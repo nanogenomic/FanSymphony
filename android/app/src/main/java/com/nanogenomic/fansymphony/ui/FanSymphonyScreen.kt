@@ -232,11 +232,13 @@ private fun WarbleBandRow(label: String, warbleHz: Double, modPct: Double, swing
 private fun SpectrumCanvas(snapshot: AcousticSnapshot) {
     val hz = snapshot.spectrumBinsHz
     val dba = snapshot.spectrumBinsDba
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val surfaceColor = MaterialTheme.colorScheme.surface
     Canvas(
         Modifier
             .fillMaxWidth()
             .height(140.dp)
-            .background(MaterialTheme.colorScheme.surface)
+            .background(surfaceColor)
     ) {
         if (hz.size < 2 || dba.size != hz.size) return@Canvas
         val lo = -110.0
@@ -250,12 +252,12 @@ private fun SpectrumCanvas(snapshot: AcousticSnapshot) {
             val y = h.toDouble() * (1.0 - t)
             if (i == 0) path.moveTo(x.toFloat(), y.toFloat()) else path.lineTo(x.toFloat(), y.toFloat())
         }
-        drawPath(path, MaterialTheme.colorScheme.primary, style = Stroke(width = 2.dp.toPx()))
+        drawPath(path, primaryColor, style = Stroke(width = 2.dp.toPx()))
         // 60/120/180/240 Hz mains ticks
         val fMin = hz.first()
         val fMax = hz.last()
         for (m in listOf(60.0, 120.0, 180.0, 240.0)) {
-            if (m in fMin..fMax) {
+            if (fMax > fMin && m in fMin..fMax) {
                 val x = ((m - fMin) / (fMax - fMin) * w).toFloat()
                 drawLine(
                     Color(0xFFFFB454),

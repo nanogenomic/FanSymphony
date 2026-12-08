@@ -42,9 +42,9 @@ class AcousticEngineTest {
         val quiet = FloatArray(n)
         for (i in 0 until n) {
             val t = i.toDouble() / sr
-            quiet[i] = (0.0008 * sin(2.0 * Math.PI * 120.0 * t)
-                + 0.0006 * sin(2.0 * Math.PI * 210.0 * t)
-                + 0.00008 * rng.nextGaussian()).toFloat()
+            quiet[i] = (0.0008 * sin(2.0 * Math.PI * 120.0 * t) +
+                0.0006 * sin(2.0 * Math.PI * 210.0 * t) +
+                0.00008 * rng.nextGaussian()).toFloat()
         }
         val r = AcousticEngine.analyze(quiet, sr)
         assertTrue("Quiet room saturated: ${r.dissonanceScore}", r.dissonanceScore < 30.0)
@@ -98,9 +98,9 @@ class AcousticEngineTest {
         val warbleWave = FloatArray(n)
         for (i in 0 until n) {
             val t = i.toDouble() / sr
-            val sW = 0.25 * sin(2.0 * Math.PI * 220.0 * t)
-                + 0.25 * sin(2.0 * Math.PI * 222.5 * t)
-                + 0.30 * sin(2.0 * Math.PI * 1200.0 * t)
+            val sW = (0.25 * sin(2.0 * Math.PI * 220.0 * t) +
+                0.25 * sin(2.0 * Math.PI * 222.5 * t) +
+                0.30 * sin(2.0 * Math.PI * 1200.0 * t))
             warbleWave[i] = (sW * 0.5).toFloat()
         }
         val r = AcousticEngine.analyze(warbleWave, sr)

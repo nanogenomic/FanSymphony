@@ -36,7 +36,7 @@ jobs:
           fansymphony doctor
 
   macos-and-ios:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Run macOS Swift Tests (18/18) & App Compilation
@@ -74,4 +74,4 @@ jobs:
           gradle-version: "8.10.2"
       - name: Run Android Unit Tests & Assemble Debug APK
         working-directory: android
-        run: gradle testDebugUnitTest assembleDebug
+        run: gradle testDebugUnitTest assembleDebug --stacktrace

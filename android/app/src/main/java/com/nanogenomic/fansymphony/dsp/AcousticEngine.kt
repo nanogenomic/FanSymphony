@@ -1,14 +1,17 @@
 package com.nanogenomic.fansymphony.dsp
 
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
+import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -90,6 +93,10 @@ private data class BeatResult(
     val swingDb: Double,
     val peaks: List<BeatPeak>
 )
+
+private data class RawPeak(val dba: Double, val db: Double, val snr: Double, val f: Double)
+
+private data class ModPeak(val hz: Double, val pct: Double)
 
 object AcousticEngine {
 
@@ -371,7 +378,6 @@ object AcousticEngine {
 
         val dist = max(2, round(1.0 / df).toInt())
         val promSpan = max(dist * 4, round(0.3 / df).toInt())
-        data class RawPeak(val dba: Double, val db: Double, val snr: Double, val f: Double)
         val peaksRaw = ArrayList<RawPeak>()
         for (k in 1 until subN - 1) {
             if (snrSub[k] < 7.0) continue
@@ -388,7 +394,7 @@ object AcousticEngine {
         }
         peaksRaw.sortByDescending { it.db }
         val topPeaks = peaksRaw.take(16).map { p ->
-            val blades = inferBladeCount(p.f, dbSub, floorSub)
+            val blades = inferBladeCount(p.f, fSub, dbSub, floorSub)
             val rpm = blades?.let { p.f / it * 60.0 }
             val hint = if (isMainsHum(p.f)) {
                 "Mains Hum (${round(p.f / 60.0).toInt() * 60}Hz)"
@@ -404,7 +410,7 @@ object AcousticEngine {
         val broad = beatAnalysis(x, sr.toInt(), 50.0, 4000.0, "Broadband (50-4000 Hz)", aWeight = true)
         val narrow = if (topPeaks.isNotEmpty()) {
             val fTop = topPeaks[0].freqHz
-            beatAnalysis(x, sr.toInt(), max(30.0, fTop - 25.0), min(sr * 0.45, fTop + 25.0), "Narrow")
+            beatAnalysis(x, sr.toInt(), max(30.0, fTop - 25.0), min(sr * 0.45, fTop + 25.0), "Narrow", aWeight = false)
         } else {
             broad
         }
@@ -540,15 +546,15 @@ object AcousticEngine {
     }
 
     /** Harmonic-comb blade inference from harmonic energy in the sub-band. */
-    private fun inferBladeCount(freqHz: Double, dbSub: DoubleArray, floorSub: DoubleArray): Int? {
+    private fun inferBladeCount(freqHz: Double, fSub: DoubleArray, dbSub: DoubleArray, floorSub: DoubleArray): Int? {
         if (isMainsHum(freqHz)) return null
-        val dfLocal = if (dbSub.size > 1) dbSub[1] - dbSub[0] else 1.0
+        val dfLocal = if (fSub.size > 1) fSub[1] - fSub[0] else 1.0
         if (dfLocal <= 0.0) return null
         for (blades in intArrayOf(7, 5, 9, 4, 11)) {
             var evidence = 0
             for (mult in intArrayOf(2, 3)) {
                 val fH = freqHz * mult
-                val k = ((fH - dbSub[0]) / dfLocal).roundToInt()
+                val k = ((fH - fSub[0]) / dfLocal).roundToInt()
                 if (k in 1 until dbSub.size - 1 && dbSub[k] - floorSub[k] >= 5.0) evidence++
             }
             if (evidence >= 2) return blades
@@ -561,7 +567,7 @@ object AcousticEngine {
      * beat. Mirrors the Hilbert+decimate reference with a pure-Kotlin windowed
      * RMS envelope at 200 Hz (480-sample window, 240-sample hop).
      */
-    private fun beatAnalysis(x: DoubleArray, sr: Int, fLo: Double, fHi: Double, label: String, aWeight: Boolean): BeatResult {
+    private fun beatAnalysis(x: DoubleArray, sr: Int, fLo: Double, fHi: Double, label: String, aWeight: Boolean = false): BeatResult {
         val empty = BeatResult(0.0, 0.0, 0.0, emptyList())
         val n = x.size
         if (n < sr / 2 || fHi <= fLo + 2.0 || fHi >= sr * 0.48) return empty
@@ -574,7 +580,7 @@ object AcousticEngine {
         fft(re, im)
         val lo = max(20.0, fLo)
         for (k in 0 until m) {
-            val f = abs(k <= m / 2 ? k * sr.toDouble() / m : (k - m) * sr.toDouble() / m)
+            val f = abs(if (k <= m / 2) k * sr.toDouble() / m else (k - m) * sr.toDouble() / m)
             val keep = f >= lo && f <= fHi
             if (!keep) {
                 re[k] = 0.0; im[k] = 0.0
@@ -638,7 +644,6 @@ object AcousticEngine {
         band.sort()
         floorPct = max(band[band.size / 2], 0.05)
         val distE = max(1, round(0.3 / dfE).toInt())
-        data class ModPeak(val hz: Double, val pct: Double)
         val modPeaks = ArrayList<ModPeak>()
         for (k in kLoE..kHiE) {
             val v = modPct[k]
