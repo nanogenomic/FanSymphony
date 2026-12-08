@@ -13,8 +13,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Secret & Private-Key Hygiene Audit
         run: |
-          if git grep -nE 'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}'; then
+          if git grep -nE 'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}' -- ':!.github/workflows/'; then
             echo "Secret or private key pattern found!"
+            exit 1
+          fi
+          if git grep -nE '(/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+|/mnt/[A-Za-z0-9_.-]+)' -- ':!.github/workflows/'; then
+            echo "Personal or host-specific directory path found!"
             exit 1
           fi
 

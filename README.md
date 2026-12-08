@@ -5,6 +5,10 @@ Acoustic fan tuner for servers with auto discovery of fans, and adjustment of fa
 ![Platform](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-0ea5e9)
 ![License](https://img.shields.io/badge/license-MIT-10b981)
 
+<p align="center">
+  <img src="docs/images/fansymphony-macos-hero.jpg" alt="FanSymphony macOS live acoustic spectrum, waterfall, 5-band warble radar, and automatic harmonic fan tuning UI" width="100%">
+</p>
+
 ---
 
 ## Cross-Platform Architecture
