@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0c10">
+  <meta name="color-scheme" content="dark">
+  <title>FanSymphony Hub</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" fill="none" stroke="#59d3c1" stroke-width="1.6"/>
+        <path d="M12 12 L12 4 A8 8 0 0 1 18.9 8 Z" fill="#59d3c1" opacity="0.85"/>
+        <path d="M12 12 L19 16 A8 8 0 0 1 12 20 Z" fill="#59d3c1" opacity="0.55"/>
+        <path d="M12 12 L5 16 A8 8 0 0 1 5 8 Z" fill="#59d3c1" opacity="0.35"/>
+      </svg>
+      <span>FanSymphony</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="live" role="tab">Live</button>
+      <button class="tab" data-tab="devices" role="tab">Devices</button>
+      <button class="tab" data-tab="solver" role="tab">Harmonic Solver</button>
+    </nav>
+    <div class="status-pill" id="stream-status">mic idle</div>
+  </header>
+
+  <main>
+    <!-- LIVE TAB -->
+    <section id="tab-live" class="panel active">
+      <div class="toolbar">
+        <button id="btn-mic" class="btn primary">Start Mic</button>
+        <span class="hint">48 kHz mono capture → POST /pcm</span>
+      </div>
+
+      <div class="cards">
+        <div class="card"><label>SPL</label><div class="big" id="m-spl">--</div><small>dBA</small></div>
+        <div class="card"><label>Beat</label><div class="big" id="m-beat">--</div><small>Hz</small></div>
+        <div class="card"><label>Swing</label><div class="big" id="m-swing">--</div><small>dB</small></div>
+        <div class="card"><label>Dissonance</label><div class="big" id="m-diss">--</div><small>/ 100</small></div>
+        <div class="card wide"><label>Interval</label><div class="mid" id="m-interval">—</div></div>
+      </div>
+
+      <h3>FFT Spectrum</h3>
+      <canvas id="c-spectrum" width="900" height="220"></canvas>
+
+      <h3>Waterfall</h3>
+      <canvas id="c-waterfall" width="900" height="180"></canvas>
+
+      <h3>5-Band Warble Radar <span class="hint">(click a band to solo-listen)</span></h3>
+      <div id="warble-radar" class="radar"></div>
+      <div class="toolbar">
+        <button id="btn-solo-clear" class="btn">Clear Solo</button>
+        <span class="hint" id="solo-label">no band soloed</span>
+      </div>
+    </section>
+
+    <!-- DEVICES TAB -->
+    <section id="tab-devices" class="panel">
+      <div class="toolbar">
+        <button id="btn-discover" class="btn primary">Discover</button>
+        <input id="custom-routes" class="input" placeholder="custom routes (comma-separated)">
+        <input id="gateway-host" class="input" placeholder="gateway hop host (optional)">
+        <button id="btn-routes" class="btn">Save Routes</button>
+      </div>
+      <div id="device-list" class="device-list"><p class="hint">No devices yet — run Discover.</p></div>
+    </section>
+
+    <!-- SOLVER TAB -->
+    <section id="tab-solver" class="panel">
+      <div class="toolbar">
+        <input id="sv-leader-rpm" class="input" type="number" value="2000" placeholder="leader RPM">
+        <input id="sv-leader-blades" class="input" type="number" value="7" placeholder="leader blades">
+        <input id="sv-follower-blades" class="input" type="number" value="7" placeholder="follower blades">
+        <button id="btn-solve" class="btn primary">Solve</button>
+      </div>
+      <table class="solve-table">
+        <thead><tr><th>Ratio</th><th>Target RPM</th><th>Beat (Hz)</th><th>Note</th><th>Cost</th></tr></thead>
+        <tbody id="sv-results"><tr><td colspan="5" class="hint">Enter a leader RPM and solve.</td></tr></tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer class="foot">FanSymphony Hub — offline dark PWA · zero external CDNs</footer>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FanSymphony connects to user-configured LAN / Tailscale `fansymphony serve` hubs
+     which default to plain HTTP on private LAN / WireGuard-encrypted Tailscale links. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fansymphony"
+version = "1.1.0"
+description = "FanSymphony — installable dark-PWA fan-acoustics hub (Linux / Windows / macOS)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+]
+
+[project.optional-dependencies]
+mic = ["sounddevice>=0.4"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+fansymphony = "fansymphony.cli:main"
+
+[tool.setuptools]
+packages = ["fansymphony"]
+
+[tool.setuptools.package-data]
+fansymphony = ["static/*"]

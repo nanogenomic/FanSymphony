@@ -1,0 +1,77 @@
+name: FanSymphony CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  privacy-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Secret & Private-Key Hygiene Audit
+        run: |
+          if git grep -nE 'BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}'; then
+            echo "Secret or private key pattern found!"
+            exit 1
+          fi
+
+  python-linux-windows:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install FanSymphony Python Package
+        run: pip install -e ".[dev]"
+      - name: Run Python Test Suite & Doctor
+        run: |
+          pytest -q
+          fansymphony doctor
+
+  macos-and-ios:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run macOS Swift Tests (18/18) & App Compilation
+        run: |
+          mkdir -p build
+          swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 -parse-as-library \
+            -framework Foundation -framework Accelerate -framework AVFoundation -framework CoreAudio \
+            Sources/DSP/AcousticEngine.swift Sources/Audio/MicCapture.swift Sources/Remote/NetworkDiscovery.swift Tests/FanSymphonyTests.swift \
+            -o build/FanSymphonyTests
+          ./build/FanSymphonyTests
+          swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 -parse-as-library \
+            -framework SwiftUI -framework AppKit -framework AVFoundation -framework Accelerate -framework CoreAudio \
+            Sources/DSP/AcousticEngine.swift Sources/Audio/MicCapture.swift Sources/Remote/FleetSSHBridge.swift \
+            Sources/Remote/NetworkDiscovery.swift Sources/UI/DeviceDiscoverySheet.swift Sources/UI/FanSymphonyApp.swift \
+            -o build/FanSymphonyApp
+      - name: Build Native iOS Simulator Target
+        run: |
+          brew install xcodegen
+          cd ios
+          xcodegen generate
+          xcodebuild -project FanSymphonyiOS.xcodeproj -scheme FanSymphonyiOS \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Run Android Unit Tests & Assemble Debug APK
+        working-directory: android
+        run: gradle testDebugUnitTest assembleDebug

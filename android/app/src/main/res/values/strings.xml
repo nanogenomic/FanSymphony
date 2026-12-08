@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FanSymphony</string>
+    <string name="mic_permission_rationale">FanSymphony needs microphone access to measure fan acoustics and detect warbling beats.</string>
+    <string name="tab_meter">Meter</string>
+    <string name="tab_devices">Devices</string>
+    <string name="tab_harmonic">Harmonic</string>
+    <string name="start_capture">Start listening</string>
+    <string name="stop_capture">Stop listening</string>
+    <string name="hub_health">Hub health</string>
+    <string name="hub_discover">Discover fans</string>
+    <string name="harmonic_solve">Solve harmonic targets</string>
+</resources>
