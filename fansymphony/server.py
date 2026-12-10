@@ -7,8 +7,13 @@ management, thermal-guarded calibration, and the harmonic gear solver.
 from __future__ import annotations
 
 import json
+import os
+import socket
+import subprocess
 import threading
 import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -113,6 +118,170 @@ def analysis_worker(state: HubState, interval: float = 1.0) -> None:
         state.stop_event.wait(interval)
 
 
+# ---------------------------------------------------------------------------
+# Read-only fleet fan telemetry for the phone "Fans" tab.
+# Fleet targets are config-driven only — nothing is hard-coded:
+#   * FANSYMPHONY_FLEET_CONFIG points at a JSON fleet config file, else
+#     ~/.config/fansymphony/fleet.json is used when present.
+#   * Optional env overrides (skipped when empty): FANSYMPHONY_ALPHA_STATE,
+#     FANSYMPHONY_BETA_STATE, FANSYMPHONY_DELTA_SSH.
+# Sources beginning with http:// or https:// are polled over HTTP; any other
+# value is treated as a BatchMode SSH target. An optional per-fan "blades"
+# map (fan label -> blade count) feeds blade-pass frequency math.
+# Never writes to any fan, never uses sudo.
+# ---------------------------------------------------------------------------
+_HTTP_TIMEOUT_SECONDS = 2.5
+_SSH_TIMEOUT_SECONDS = 6.0
+_FLEET_MAX_WORKERS = 4
+
+
+def _read_only_mode() -> bool:
+    return os.environ.get("FANSYMPHONY_READONLY", "") == "1"
+
+
+def load_fleet_config() -> dict:
+    """Load fleet sources + per-fan blade counts; empty dict fields when unset."""
+    path = os.environ.get("FANSYMPHONY_FLEET_CONFIG", "").strip()
+    if not path:
+        default = Path.home() / ".config" / "fansymphony" / "fleet.json"
+        if default.is_file():
+            path = str(default)
+    raw: dict = {}
+    if path:
+        try:
+            loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        except (OSError, ValueError):
+            raw = {}
+    sources = dict(raw.get("sources") or {})
+    blades = dict(raw.get("blades") or {})
+    for name, env_key in (("alpha", "FANSYMPHONY_ALPHA_STATE"),
+                          ("beta", "FANSYMPHONY_BETA_STATE"),
+                          ("delta", "FANSYMPHONY_DELTA_SSH")):
+        override = os.environ.get(env_key, "")
+        if override:
+            sources[name] = override
+    return {"sources": sources, "blades": blades}
+
+
+def _sanitize_fleet_error(exc: Exception) -> str:
+    """Map any failure to a generic token: never leak URLs, IPs, or SSH targets."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    return "unreachable"
+
+
+class FleetFans:
+    def __init__(self, interval: float = 8.0, config: dict | None = None):
+        self.interval = interval
+        self.lock = threading.Lock()
+        self.data: dict = {"ts": 0, "hosts": {}}
+        self.stop = threading.Event()
+        cfg = load_fleet_config() if config is None else config
+        self.sources = {str(k): str(v).strip()
+                        for k, v in (cfg.get("sources") or {}).items() if str(v).strip()}
+        self.blades_by_label: dict = {}
+        for label, count in (cfg.get("blades") or {}).items():
+            try:
+                self.blades_by_label[str(label)] = int(count)
+            except (TypeError, ValueError):
+                pass
+
+    @staticmethod
+    def _fetch_http(url: str) -> dict:
+        with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT_SECONDS) as r:
+            return json.loads(r.read().decode())
+
+    @staticmethod
+    def _fetch_ssh(target: str) -> dict:
+        out = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target,
+             "cat /var/lib/gpufand/state.json"],
+            capture_output=True, text=True, timeout=_SSH_TIMEOUT_SECONDS)
+        if out.returncode != 0:
+            raise RuntimeError("unreachable")
+        return json.loads(out.stdout)
+
+    @staticmethod
+    def _norm_alpha_beta(name: str, j: dict) -> dict:
+        return {
+            "name": name, "host": j.get("host"), "ok": True, "ts": j.get("ts"),
+            "temps": {"CPU Tctl": j.get("tctl"), "CPU EMA": j.get("cpu_t_ema")},
+            "mode": j.get("cpu_harmonic_mode"),
+            "training": bool(j.get("training_mode_active")),
+            "fans": [{"label": "CPU fan", "rpm": j.get("local_cpu_rpm", j.get("cpu_rpm")),
+                      "duty": j.get("local_cpu_duty", j.get("cpu_duty")),
+                      "target_rpm": j.get("cpu_target_rpm")},
+                     {"label": "Case fans (x4)", "rpm": None,
+                      "duty": j.get("local_case_duty", j.get("case_duty"))}],
+            "notes": ["cpu busy %.0f%%" % j["cpu_busy_pct"]] if j.get("cpu_busy_pct") is not None else [],
+            "guard_hits": j.get("guard_hits") or [],
+        }
+
+    @staticmethod
+    def _norm_ssh(name: str, j: dict) -> dict:
+        fans = [{"label": k, "rpm": v, "duty": None} for k, v in (j.get("fans") or {}).items()]
+        for i, r in enumerate(j.get("tt_rpms") or []):
+            fans.append({"label": "TT card %d" % i, "rpm": r, "duty": None})
+        if fans:
+            for f in fans:
+                if f["label"] in ("FAN1", "FAN2", "FAN3", "FAN4", "FAN5"):
+                    f["duty"] = j.get("zone0")
+                elif f["label"] == "FANB":
+                    f["duty"] = j.get("zone1")
+        return {
+            "name": name, "host": name, "ok": True, "ts": j.get("ts"),
+            "temps": {"GPU": j.get("gpu_c"), "CPU": j.get("cpu_c"), "TT ASIC": j.get("tt_c")},
+            "mode": j.get("reason"), "training": False, "fans": fans,
+            "notes": ["zone0 (case) %s%%, zone1 (FANB) %s%%" % (j.get("zone0"), j.get("zone1")),
+                      "TT acoustic: %s" % j.get("tt_summary")],
+            "guard_hits": [],
+        }
+
+    def _annotate_blades(self, host: dict) -> None:
+        """Attach configured blade counts + blade-pass Hz (only when rpm > 0)."""
+        for f in host.get("fans", []):
+            blades = self.blades_by_label.get(f.get("label"))
+            rpm = f.get("rpm")
+            f["blades"] = blades
+            if blades and isinstance(rpm, (int, float)) and rpm > 0:
+                f["bpf_hz"] = round(rpm * blades / 60.0, 2)
+
+    def _refresh_host(self, name: str, target: str) -> tuple:
+        try:
+            if target.startswith(("http://", "https://")):
+                host = self._norm_alpha_beta(name, self._fetch_http(target))
+            else:
+                host = self._norm_ssh(name, self._fetch_ssh(target))
+            self._annotate_blades(host)
+            return name, host
+        except Exception as exc:  # one host down must not blank the others
+            return name, {"name": name, "ok": False, "error": _sanitize_fleet_error(exc),
+                          "fans": [], "temps": {}}
+
+    def refresh(self) -> None:
+        hosts: dict = {}
+        if self.sources:
+            with ThreadPoolExecutor(max_workers=_FLEET_MAX_WORKERS) as pool:
+                futures = [pool.submit(self._refresh_host, name, target)
+                           for name, target in self.sources.items()]
+                for fut in as_completed(futures):
+                    name, host = fut.result()
+                    hosts[name] = host
+        with self.lock:
+            self.data = {"ts": time.time(), "hosts": hosts}
+
+    def loop(self) -> None:
+        while not self.stop.is_set():
+            self.refresh()
+            self.stop.wait(self.interval)
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return json.loads(json.dumps(self.data, default=str))
+
+
 class HubHandler(BaseHTTPRequestHandler):
     server_version = f"FanSymphony/{__version__}"
     hub: HubState  # injected via build_server
@@ -197,6 +366,8 @@ class HubHandler(BaseHTTPRequestHandler):
             with hub.lock:
                 res = dict(hub.latest_result)
             self._send_json(200, res)
+        elif path == "/api/fans":
+            self._send_json(200, self.server.fleet.snapshot())
         elif path == "/api/devices":
             with hub.persist_lock:
                 self._send_json(200, {"devices": hub.state.get("devices", []),
@@ -279,6 +450,8 @@ class HubHandler(BaseHTTPRequestHandler):
                 s.setdefault("saved_roles", {})[device_id] = "acoustic_peer" if locked else role
             snap = hub.update_state(_mutate_role)
             self._send_json(200, {"ok": True, "devices": snap.get("devices", [])})
+        elif path == "/api/calibrate" and _read_only_mode():
+            self._send_json(403, {"ok": False, "error": "hub is read-only (FANSYMPHONY_READONLY=1); calibration disabled"})
         elif path == "/api/calibrate":
             device_id = body.get("device_id") or body.get("id")
             device = self._find_device(hub, device_id)
@@ -336,6 +509,7 @@ class HubServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     hub: HubState
+    fleet: "FleetFans"
 
 
 def build_server(host: str = "127.0.0.1", port: int = 19110) -> HubServer:
@@ -346,6 +520,8 @@ def build_server(host: str = "127.0.0.1", port: int = 19110) -> HubServer:
     t = threading.Thread(target=analysis_worker, args=(hub,), daemon=True)
     server.analysis_thread = t
     t.start()
+    server.fleet = FleetFans()
+    threading.Thread(target=server.fleet.loop, daemon=True).start()
     return server
 
 

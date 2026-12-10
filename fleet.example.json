@@ -1,0 +1,21 @@
+{
+  "_comment": "Synthetic example fleet config. Copy to ~/.config/fansymphony/fleet.json and point FANSYMPHONY_FLEET_CONFIG at it. Hosts use RFC-6598 Carrier-NAT placeholder addresses; sources beginning with http:// are polled over HTTP, anything else is a BatchMode SSH target.",
+  "sources": {
+    "node-a": "http://100.64.0.10:19109/state",
+    "node-b": "http://100.64.0.11:19109/state",
+    "chassis-1": "chassis-1"
+  },
+  "blades": {
+    "CPU fan": 9,
+    "Case fans (x4)": 7,
+    "FAN1": 7,
+    "FAN2": 7,
+    "FAN3": 7,
+    "FAN4": 7,
+    "FAN5": 7,
+    "FANA": 7,
+    "FANB": 9,
+    "TT card 0": 11,
+    "TT card 1": 11
+  }
+}

@@ -118,13 +118,18 @@ pytest -q tests/test_fansymphony_ingest.py tests/test_cross_platform.py
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `FANSYMPHONY_PRIMARY_HOST` | Primary SSH target for live PCM ingest / Fan Sync | `server-a` |
-| `FANSYMPHONY_SECONDARY_HOST` | Secondary synchronized server alias | `server-b` |
-| `FANSYMPHONY_CHASSIS_HOST` | Chassis / GPU server alias | `gpu-node` |
-| `FANSYMPHONY_REF_HOST` | Read-only acoustic peer host (empty disables) | `""` |
+| `FANSYMPHONY_PRIMARY_STATE_URL` | Primary HTTP JSON `/state` endpoint for live PCM ingest / Fan Sync | `http://127.0.0.1:19109/state` |
+| `FANSYMPHONY_SECONDARY_STATE_URL` | Secondary synchronized server `/state` endpoint (empty disables) | `""` |
+| `FANSYMPHONY_CHASSIS_STATE_URL` | Chassis / GPU server `/state` endpoint (empty disables) | `""` |
+| `FANSYMPHONY_CHASSIS_HOST` | Chassis / GPU SSH target (empty disables) | `""` |
+| `FANSYMPHONY_REF_SSH` | Read-only acoustic peer SSH target (empty disables) | `""` |
+| `FANSYMPHONY_BMC_CACHE` | Optional BMC fan-cache JSON path | `/run/bmc-fan-cache.json` |
+| `FANSYMPHONY_TELEMETRY_JSON` | Optional read-only reference-node telemetry JSON path | `""` |
+| `FANSYMPHONY_HTTP_HOST` / `FANSYMPHONY_HTTP_PORT` | HTTP bind address for the hub/ingest endpoints | `127.0.0.1` / `19110` |
 | `FANSYMPHONY_LIVE_DIR` | Directory for telemetry & learned room profiles | `~/.local/share/fansymphony/live` |
-| `FANSYMPHONY_INGEST_SCRIPT` | Path to remote `fansymphony_ingest.py` | `~/.local/bin/fansymphony_ingest.py` |
-| `FANSYMPHONY_CHASSIS_STATE_URL` | Optional HTTP JSON `/state` endpoint for chassis daemon | `""` |
+| `FANSYMPHONY_FLEET_CONFIG` | Path to fleet JSON config for the Fans tab (falls back to `~/.config/fansymphony/fleet.json`; see `fleet.example.json`) | `""` (empty = no fleet polling) |
+| `FANSYMPHONY_ALPHA_STATE` / `FANSYMPHONY_BETA_STATE` / `FANSYMPHONY_DELTA_SSH` | Optional per-fleet-source overrides (skipped when empty) | `""` |
+| `FANSYMPHONY_READONLY` | Set to `1` to block `/api/calibrate` (returns 403) | `""` (calibration allowed) |
 
 ---
 

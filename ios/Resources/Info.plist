@@ -25,7 +25,9 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>FanSymphony listens to server fan acoustics via your iPhone/iPad microphone to detect beat frequencies and guide harmonic tuning.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>FanSymphony connects to your local or Tailscale FanSymphony Hub to stream telemetry and manage discovered servers.</string>
+    <string>FanSymphony connects to your FanSymphony hub on your local network or Tailscale tailnet to display live fan telemetry and stream audio.</string>
+    <key>FanSymphonyDefaultHubURL</key>
+    <string></string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

@@ -7,6 +7,9 @@ final class IOSFanSymphonyModel: ObservableObject {
     @Published var hubConnected: Bool = false
     @Published var streamToHub: Bool = false
     @Published var hubURL: String = "http://127.0.0.1:19110"
+    @Published var fans: FleetFansResponse? = nil
+    @Published var fansError: String? = nil
+    @Published var fansLastFetchOK: Bool = false
     @Published var gatewayHost: String = ""
     @Published var snapshot: AcousticSnapshot? = nil
     @Published var soloBandLabel: String? = nil
@@ -24,8 +27,28 @@ final class IOSFanSymphonyModel: ObservableObject {
     private let client = HubClient()
     private var timer: Timer? = nil
     private var streamingTaskRunning: Bool = false
+    private var fansPollTask: Task<Void, Never>? = nil
+
+    static let hubURLDefaultsKey = "fansymphony_hub_url"
+
+    /// Persisted hub address: UserDefaults > app Info.plist default > loopback fallback.
+    static func loadPersistedHubURL() -> String {
+        let stored = UserDefaults.standard.string(forKey: hubURLDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !stored.isEmpty { return stored }
+        let fromPlist = (Bundle.main.object(forInfoDictionaryKey: "FanSymphonyDefaultHubURL") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !fromPlist.isEmpty { return fromPlist }
+        return "http://127.0.0.1:19110"
+    }
+
+    func setHubURL(_ url: String) {
+        hubURL = url
+        UserDefaults.standard.set(url, forKey: Self.hubURLDefaultsKey)
+    }
 
     init() {
+        hubURL = Self.loadPersistedHubURL()
         mic.onPcmChunk = { [weak self] chunk in
             Task { @MainActor in
                 guard let self, self.streamToHub, !self.streamingTaskRunning else { return }
@@ -133,6 +156,39 @@ final class IOSFanSymphonyModel: ObservableObject {
         }
     }
 
+    // ---- Fleet fan telemetry polling ------------------------------------
+
+    func refreshFans() async {
+        client.baseURL = hubURL
+        do {
+            let resp = try await client.fetchFans()
+            fans = resp
+            fansError = nil
+            fansLastFetchOK = true
+        } catch {
+            fansLastFetchOK = false
+            fansError = error.localizedDescription
+        }
+    }
+
+    /// Polls /api/fans every 5 seconds while the Fans tab is visible.
+    func setFansPolling(active: Bool) {
+        if active {
+            guard fansPollTask == nil else { return }
+            fansPollTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    await self.refreshFans()
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                }
+            }
+        } else {
+            fansPollTask?.cancel()
+            fansPollTask = nil
+        }
+    }
+
     func harmonicSuggestions() -> [(label: String, targetRpm: Double, beatHz: Double, cost: Double)] {
         let rpm = max(400.0, Double(leaderRpmText) ?? 2100.0)
         let fLeader = rpm * Double(leaderBlades) / 60.0
@@ -151,18 +207,29 @@ final class IOSFanSymphonyModel: ObservableObject {
 @main
 struct FanSymphonyiOSApp: App {
     @StateObject private var model = IOSFanSymphonyModel()
+    @State private var selectedTab: Int = 0
 
     var body: some Scene {
         WindowGroup {
-            TabView {
+            TabView(selection: $selectedTab) {
+                FansTabView(model: model)
+                    .tabItem { Label("Fans", systemImage: "fanblades") }
+                    .tag(0)
                 MeterTabView(model: model)
                     .tabItem { Label("Meter", systemImage: "waveform.path.ecg") }
+                    .tag(1)
                 DevicesTabView(model: model)
                     .tabItem { Label("Devices", systemImage: "network") }
+                    .tag(2)
                 HarmonicTabView(model: model)
                     .tabItem { Label("Harmonic", systemImage: "tuningfork") }
+                    .tag(3)
             }
             .preferredColorScheme(.dark)
+            .onAppear { model.setFansPolling(active: selectedTab == 0) }
+            .onChange(of: selectedTab) { _, newValue in
+                model.setFansPolling(active: newValue == 0)
+            }
         }
     }
 }
@@ -267,7 +334,10 @@ struct DevicesTabView: View {
         NavigationStack {
             List {
                 Section("FanSymphony Hub (Tailscale / LAN)") {
-                    TextField("http://server-host:19110", text: $model.hubURL)
+                    TextField("http://server-host:19110", text: Binding(
+                        get: { model.hubURL },
+                        set: { model.setHubURL($0) }
+                    ))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     TextField("Optional Gateway Hop Host", text: $model.gatewayHost)

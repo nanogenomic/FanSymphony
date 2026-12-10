@@ -7,6 +7,7 @@ const $ = (id) => document.getElementById(id);
 // ---------------------------------------------------------------- tabs
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
+    if (btn.dataset.tab === "fans") pollFans();
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
     document.querySelectorAll(".panel").forEach((p) =>
       p.classList.toggle("active", p.id === "tab-" + btn.dataset.tab));
@@ -272,13 +273,13 @@ function renderDevices(devices) {
     div.className = "device";
     const locked = d.read_only_locked;
     div.innerHTML =
-      `<div class="row"><span class="title">${d.display_name || d.id}</span>` +
+      `<div class="row"><span class="title">${esc(d.display_name || d.id)}</span>` +
       `<span class="badge ${d.online ? "online" : ""}">${d.online ? "online" : "offline"}</span>` +
       (locked ? '<span class="badge locked">READ-ONLY LOCK</span>' : "") +
-      `<span class="hint">${d.control_summary || ""}</span></div>` +
+      `<span class="hint">${esc(d.control_summary || "")}</span></div>` +
       `<div class="row"><span class="hint">${(d.sources || []).join(", ")} · ${d.os_name || "?"} · ` +
       `chips ${(d.hwmon_chips || []).length} · gpus ${(d.gpu_fans || []).length}` +
-      (d.probe_error ? " · err: " + d.probe_error : "") + "</span></div>" +
+      (d.probe_error ? " · err: " + esc(d.probe_error) : "") + "</span></div>" +
       `<div class="row">` +
       `<button class="btn" data-act="probe">Probe</button>` +
       `<button class="btn" data-act="calibrate">Calibrate</button>` +
@@ -344,6 +345,84 @@ $("btn-solve").addEventListener("click", async () => {
 });
 
 // ---------------------------------------------------------------- service worker (offline)
+
+// ---------------------------------------------------------------- Fans tab (read-only fleet view, phone-first)
+const bladesInput = $("fans-blades");
+bladesInput.value = localStorage.getItem("fs-blades") || "7";
+bladesInput.addEventListener("change", () => { localStorage.setItem("fs-blades", bladesInput.value); pollFans(); });
+let fansTimer = 0;
+let lastFans = null;
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const clampBlades = (n) => Math.max(3, Math.min(15, n));
+const fanBladeKey = (host, label) => "fs-blade:" + host + "|" + label;
+function bladesFor(host, label, serverBlades) {
+  // Priority: per-fan UI edit (localStorage) > server-provided blades > global default.
+  const stored = parseInt(localStorage.getItem(fanBladeKey(host, label)), 10);
+  if (!isNaN(stored) && stored >= 3 && stored <= 15) return stored;
+  if (serverBlades) return clampBlades(parseInt(serverBlades, 10) || 7);
+  return clampBlades(parseInt(bladesInput.value, 10) || 7);
+}
+$("fans-hosts").addEventListener("change", (e) => {
+  const t = e.target;
+  if (t && t.matches && t.matches("[data-fan-blade]")) {
+    const n = parseInt(t.value, 10);
+    if (!isNaN(n) && n >= 3 && n <= 15) {
+      localStorage.setItem(fanBladeKey(t.dataset.host, t.dataset.label), String(n));
+      if (lastFans) renderFans(lastFans);
+    }
+  }
+});
+function renderFans(d) {
+  const all = [];
+  const html = Object.values(d.hosts || {}).map((h) => {
+    if (!h.ok) return `<div class="device"><div class="title">${esc(h.name)} <span class="badge locked">offline</span></div><div class="hint">${esc(h.error || "")}</div></div>`;
+    const temps = Object.entries(h.temps || {}).filter(([, v]) => v != null)
+      .map(([k, v]) => `<span class="badge">${esc(k)} ${Number(v).toFixed(0)}°C</span>`).join(" ");
+    const rows = (h.fans || []).map((f) => {
+      const rpm = Number(f.rpm);
+      const blades = bladesFor(h.name, f.label, f.blades);
+      const hz = rpm > 0 ? Math.round((rpm * blades) / 60) : null; // guard rpm > 0 before BPF math
+      if (hz) all.push({ host: h.name, label: f.label, hz });
+      return `<tr><td>${esc(f.label)}</td><td>${f.rpm != null ? Math.round(rpm) : "—"}</td><td>${f.duty != null ? f.duty + "%" : "—"}</td>` +
+        `<td><input class="input mini" type="number" min="3" max="15" value="${blades}" data-fan-blade data-host="${esc(h.name)}" data-label="${esc(f.label)}"></td>` +
+        `<td>${hz != null ? hz + " Hz" : "—"}</td></tr>`;
+    }).join("");
+    const notes = (h.notes || []).concat(h.mode ? ["mode: " + h.mode] : [], h.training ? ["training mode (fans pinned for load)"] : [],
+      (h.guard_hits || []).length ? ["guards: " + h.guard_hits.join(", ")] : []).map((n) => `<div class="hint">${esc(n)}</div>`).join("");
+    return `<div class="device"><div class="title">${esc(h.name)} ${temps}</div>
+      <div class="tablewrap"><table class="solve-table"><thead><tr><th>Fan</th><th>RPM</th><th>Duty</th><th>Blades</th><th>Blade-pass</th></tr></thead><tbody>${rows}</tbody></table></div>${notes}</div>`;
+  }).join("");
+  $("fans-hosts").innerHTML = html || '<p class="hint">No data yet.</p>';
+  // Beat pairs computed on the same rounded Hz that is displayed (<= 25 Hz).
+  const pairs = [];
+  for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
+    const diff = Math.abs(all[i].hz - all[j].hz);
+    if (diff <= 25) pairs.push({ a: all[i], b: all[j], diff });
+  }
+  pairs.sort((x, y) => x.diff - y.diff);
+  $("fans-beats").innerHTML = pairs.length ? pairs.slice(0, 12).map((p) =>
+    `<div class="device"><span class="title">${esc(p.a.host)} ${esc(p.a.label)}</span> ↔ <span class="title">${esc(p.b.host)} ${esc(p.b.label)}</span>
+     <div class="hint">${p.a.hz} Hz vs ${p.b.hz} Hz → beat ${p.diff} Hz ${p.diff < 1 ? "(unison)" : p.diff < 12 ? "(audible warble)" : "(slow rough)"}</div></div>`).join("")
+    : '<p class="hint">No fan pairs within 25 Hz of each other right now.</p>';
+  $("fans-updated").textContent = d.ts ? "updated " + new Date(d.ts * 1000).toLocaleTimeString() : "no data";
+}
+function fansVisible() {
+  const panel = $("tab-fans");
+  return document.visibilityState === "visible" && (!panel || panel.classList.contains("active"));
+}
+async function pollFans() {
+  clearTimeout(fansTimer);
+  if (fansVisible()) {
+    try { lastFans = await (await fetch("/api/fans")).json(); renderFans(lastFans); }
+    catch (e) { $("fans-updated").textContent = "hub unreachable"; }
+  }
+  fansTimer = setTimeout(pollFans, 6000); // keep the timer alive, just skip fetching while hidden
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && fansVisible()) { clearTimeout(fansTimer); pollFans(); }
+});
+pollFans();
+
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
