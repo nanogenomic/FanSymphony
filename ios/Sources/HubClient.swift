@@ -107,14 +107,20 @@ public struct FleetBeatingPair: Decodable, Identifiable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        first = (try? c.decodeIfPresent(String.self, forKey: .first)) ?? nil
-        if first == nil { first = (try? c.decodeIfPresent(String.self, forKey: .fanA)) ?? nil }
-        if first == nil { first = (try? c.decodeIfPresent(String.self, forKey: .a)) ?? nil }
-        if first == nil { first = (try? c.decodeIfPresent(String.self, forKey: .left)) ?? nil }
-        second = (try? c.decodeIfPresent(String.self, forKey: .second)) ?? nil
-        if second == nil { second = (try? c.decodeIfPresent(String.self, forKey: .fanB)) ?? nil }
-        if second == nil { second = (try? c.decodeIfPresent(String.self, forKey: .b)) ?? nil }
-        if second == nil { second = (try? c.decodeIfPresent(String.self, forKey: .right)) ?? nil }
+        var f = (try? c.decodeIfPresent(String.self, forKey: .first)) ?? nil
+        if f == nil { f = (try? c.decodeIfPresent(String.self, forKey: .fanA)) ?? nil }
+        if f == nil { f = (try? c.decodeIfPresent(String.self, forKey: .a)) ?? nil }
+        if f == nil { f = (try? c.decodeIfPresent(String.self, forKey: .left)) ?? nil }
+        var s = (try? c.decodeIfPresent(String.self, forKey: .second)) ?? nil
+        if s == nil { s = (try? c.decodeIfPresent(String.self, forKey: .fanB)) ?? nil }
+        if s == nil { s = (try? c.decodeIfPresent(String.self, forKey: .b)) ?? nil }
+        if s == nil { s = (try? c.decodeIfPresent(String.self, forKey: .right)) ?? nil }
+        if (f == nil || s == nil), let arr = (try? c.decodeIfPresent([String].self, forKey: .sources)) ?? nil {
+            if f == nil, arr.count >= 1 { f = arr[0] }
+            if s == nil, arr.count >= 2 { s = arr[1] }
+        }
+        self.first = f
+        self.second = s
         if let h = (try? c.decodeIfPresent(Double.self, forKey: .beatHz)) ?? nil {
             beatHz = h
         } else if let h = (try? c.decodeIfPresent(Double.self, forKey: .beatHzAlt)) ?? nil {
