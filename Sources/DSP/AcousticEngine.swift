@@ -191,6 +191,23 @@ public struct DeltaTTCandidate: Identifiable, Codable {
     public var effectiveCost: Double { measuredCost ?? predictedCost }
 }
 
+public struct ZetaChordCandidate: Identifiable, Codable {
+    public var id: String { duties.map(String.init).joined(separator: "_") }
+    public let duties: [Int]
+    public let baseDuties: [Int]
+    public let predictedRpms: [Double]
+    public let predictedBpfsHz: [Double]
+    public let chordSummary: String
+    public let harmonyScore: Double
+    public let predictedCost: Double
+    public var measuredScore: Double?
+    public var measuredSwingDb: Double?
+    public var measuredDba: Double?
+    public let note: String
+
+    public var effectiveCost: Double { measuredScore ?? predictedCost }
+}
+
 public struct FanRpmHint: Codable, Hashable {
     public let label: String
     public let rpm: Double
@@ -1230,6 +1247,15 @@ public final class AcousticEngine {
             label = score >= 65.0 ? "Major Consonant" : "Clashing Cluster"
         }
         return ChordHarmonySummary(score: score, label: label, isMajorConsonant: score >= 65.0)
+    }
+
+    /// Strict upward-only thermal safety floor matching Zeta's GPU blower curve.
+    /// Never commands below live automatic duty or the temperature curve (100% >= 87C).
+    public static func zetaThermalFloor(tempC: Double, livePct: Int) -> Int {
+        if tempC >= 87.0 { return 100 }
+        let curve: [[Double]] = [[80.0, 65.0], [84.0, 85.0], [87.0, 100.0], [100.0, 100.0]]
+        let curveFloor = tempC >= 80.0 ? Int(round(interpolateTable(curve, x: tempC))) : 0
+        return max(0, min(100, max(livePct, curveFloor)))
     }
 
     /// Isolates acoustic roughness, beating, HF harmonic clashes (1x..4x BPF), and band loudness
@@ -2357,5 +2383,136 @@ public enum AcousticOptimizer {
             }
         }
         return picked
+    }
+
+    /// Searches upward-only duty adjustments on multi-GPU 35-blade blowers (e.g. Zeta)
+    /// to separate unison/minor-2nd semitone clusters into consonant Major intervals
+    /// while strictly respecting `zetaThermalFloor(tempC:livePct:)` on every card.
+    public static func suggestZetaMajorChords(
+        tempsC: [Double],
+        livePcts: [Int],
+        liveRpms: [Double],
+        roomObstacleHz: [Double] = [],
+        majorHarmony: Bool = true,
+        maxCandidates: Int = 8
+    ) -> [ZetaChordCandidate] {
+        let n = min(tempsC.count, min(livePcts.count, 4))
+        guard n >= 2 else { return [] }
+
+        var floors: [Int] = []
+        var rpmPerPct: [Double] = []
+        for i in 0..<n {
+            floors.append(AcousticEngine.zetaThermalFloor(tempC: tempsC[i], livePct: livePcts[i]))
+            if i < liveRpms.count && liveRpms[i] > 400.0 && livePcts[i] > 15 {
+                rpmPerPct.append(liveRpms[i] / Double(livePcts[i]))
+            } else {
+                rpmPerPct.append(33.6)
+            }
+        }
+
+        var optionsPerGpu: [[Int]] = []
+        for i in 0..<n {
+            if floors[i] >= 98 {
+                optionsPerGpu.append([100])
+            } else {
+                var set = Set<Int>()
+                for s in [0, 4, 8, 12, 16] {
+                    set.insert(min(100, floors[i] + s))
+                }
+                optionsPerGpu.append(set.sorted())
+            }
+        }
+
+        var combos: [[Int]] = [[]]
+        for opts in optionsPerGpu {
+            var next: [[Int]] = []
+            for prefix in combos {
+                for opt in opts {
+                    next.append(prefix + [opt])
+                }
+            }
+            combos = next
+        }
+
+        let obsFiltered = roomObstacleHz.filter { $0 > 120.0 && $0 <= 6500.0 }
+        var scored: [ZetaChordCandidate] = []
+        var seenIds = Set<String>()
+
+        for duties in combos {
+            let key = duties.map(String.init).joined(separator: "_")
+            if seenIds.contains(key) { continue }
+            seenIds.insert(key)
+
+            var rpms: [Double] = []
+            var bpfs: [Double] = []
+            for i in 0..<n {
+                let r = (duties[i] == floors[i] && i < liveRpms.count && liveRpms[i] > 400.0 && floors[i] == livePcts[i])
+                    ? liveRpms[i]
+                    : max(300.0, Double(duties[i]) * rpmPerPct[i])
+                rpms.append(r)
+                bpfs.append(r * 35.0 / 60.0)
+            }
+
+            var cost = 0.0
+            for i in 0..<n {
+                for j in (i + 1)..<n {
+                    if majorHarmony {
+                        cost += AcousticEngine.majorIntervalCost(f1: bpfs[i], f2: bpfs[j]).cost
+                    } else {
+                        let df = abs(bpfs[i] - bpfs[j])
+                        let unison = df < 35.0 ? 36.0 * (1.0 - df / 35.0) : 0.0
+                        cost += unison + AcousticEngine.plompLeveltDissonance(f1: bpfs[i], f2: bpfs[j], a1: 1.0, a2: 1.0)
+                    }
+                    let df2 = abs(2.0 * bpfs[i] - 2.0 * bpfs[j])
+                    if df2 < 30.0 {
+                        cost += 12.0 * (1.0 - df2 / 30.0)
+                    }
+                }
+                for obs in obsFiltered {
+                    cost += 0.25 * AcousticEngine.majorIntervalCost(f1: bpfs[i], f2: obs).cost
+                }
+                cost += 0.22 * Double(max(0, duties[i] - floors[i]))
+            }
+
+            let peaks = bpfs.enumerated().map { (idx, f) in
+                TonalPeak(
+                    freqHz: f,
+                    levelDb: -50.0,
+                    levelDba: -48.0,
+                    snrDb: 20.0,
+                    inferredBladeCount: 35,
+                    inferredRpm: rpms[idx],
+                    sourceHint: "Zeta GPU\(idx) (35b)"
+                )
+            }
+            let harmony = AcousticEngine.evaluateRoomChordHarmony(peaks: peaks)
+            let diffs = (0..<n).compactMap { i -> String? in
+                let dlt = duties[i] - floors[i]
+                return dlt > 0 ? "G\(i) +\(dlt)%" : nil
+            }
+            let noteStr = diffs.isEmpty ? "Current baseline" : "Upward-only: \(diffs.joined(separator: ", "))"
+
+            scored.append(ZetaChordCandidate(
+                duties: duties,
+                baseDuties: floors,
+                predictedRpms: rpms,
+                predictedBpfsHz: bpfs,
+                chordSummary: harmony.label,
+                harmonyScore: harmony.score,
+                predictedCost: cost,
+                measuredScore: nil,
+                measuredSwingDb: nil,
+                measuredDba: nil,
+                note: noteStr
+            ))
+        }
+
+        scored.sort { $0.predictedCost < $1.predictedCost }
+        var result = Array(scored.prefix(maxCandidates))
+        if let baseCand = scored.first(where: { $0.duties == floors }),
+           !result.contains(where: { $0.id == baseCand.id }) {
+            result.append(baseCand)
+        }
+        return result
     }
 }

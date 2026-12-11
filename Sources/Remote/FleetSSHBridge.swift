@@ -2,10 +2,11 @@ import Darwin
 import Foundation
 
 public enum TargetSelection: String, CaseIterable, Identifiable {
-    case all = "All (α+β+δ)"
+    case all = "All (α+β+δ+ζ)"
     case both = "Alpha + Beta"
     case deltaTT = "Delta ↔ TT"
     case delta = "Delta Only"
+    case zeta = "Zeta Only"
     case alpha = "Alpha Only"
     case beta = "Beta Only"
     case listenOnly = "Listen Only"
@@ -64,6 +65,9 @@ public struct ZetaLiveState: Codable {
     public var gpuTempsC: [Double] = []
     public var gpuMaxTempC: Double? = nil
     public var caseDutyText: String = ""
+    public var duoUnlocked: Bool? = nil
+    public var sudoReady: Bool = false
+    public var majorDaemonInstalled: Bool = false
     public init() {}
 }
 
@@ -102,8 +106,26 @@ public struct FleetRuntimeConfig: Codable, Sendable {
     public var fanConfDir: String = "/etc/fansymphony"
     public var fanDaemonSource: String = ""
     public var chassisApplyCmd: String = ""
+    public var zetaBlowerKitDir: String = ""
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        primaryHost = try c.decodeIfPresent(String.self, forKey: .primaryHost) ?? "server-a"
+        primaryFallback = try c.decodeIfPresent(String.self, forKey: .primaryFallback) ?? "server-a"
+        secondaryHost = try c.decodeIfPresent(String.self, forKey: .secondaryHost) ?? "server-b"
+        chassisHost = try c.decodeIfPresent(String.self, forKey: .chassisHost) ?? "gpu-node"
+        refHost = try c.decodeIfPresent(String.self, forKey: .refHost) ?? ""
+        primaryStateURL = try c.decodeIfPresent(String.self, forKey: .primaryStateURL) ?? "http://127.0.0.1:19109/state"
+        secondaryStateURL = try c.decodeIfPresent(String.self, forKey: .secondaryStateURL) ?? ""
+        remoteLiveDir = try c.decodeIfPresent(String.self, forKey: .remoteLiveDir) ?? "$HOME/.local/share/fansymphony/live"
+        remoteIngestScript = try c.decodeIfPresent(String.self, forKey: .remoteIngestScript) ?? "$HOME/.local/bin/fansymphony_ingest.py"
+        fanConfDir = try c.decodeIfPresent(String.self, forKey: .fanConfDir) ?? "/etc/fansymphony"
+        fanDaemonSource = try c.decodeIfPresent(String.self, forKey: .fanDaemonSource) ?? ""
+        chassisApplyCmd = try c.decodeIfPresent(String.self, forKey: .chassisApplyCmd) ?? ""
+        zetaBlowerKitDir = try c.decodeIfPresent(String.self, forKey: .zetaBlowerKitDir) ?? ""
+    }
 
     public static let shared: FleetRuntimeConfig = {
         var cfg = FleetRuntimeConfig()
@@ -127,6 +149,7 @@ public struct FleetRuntimeConfig: Codable, Sendable {
         if let v = env["FANSYMPHONY_FAN_CONF_DIR"], !v.isEmpty { cfg.fanConfDir = v }
         if let v = env["FANSYMPHONY_FAN_DAEMON_SRC"] { cfg.fanDaemonSource = v }
         if let v = env["FANSYMPHONY_CHASSIS_APPLY_CMD"] { cfg.chassisApplyCmd = v }
+        if let v = env["FANSYMPHONY_ZETA_KIT_DIR"] { cfg.zetaBlowerKitDir = v }
         return cfg
     }()
 }
@@ -335,6 +358,11 @@ public final class FleetController {
         case "alpha": return cfg.primaryHost
         case "beta": return cfg.secondaryHost
         case "delta": return cfg.chassisHost
+        case "zeta":
+            guard !cfg.refHost.isEmpty else {
+                throw NSError(domain: "FanSymphony.SSH", code: 11, userInfo: [NSLocalizedDescriptionKey: "Zeta refHost not configured in fleet.json"])
+            }
+            return cfg.refHost
         default:
             throw NSError(domain: "FanSymphony.SSH", code: 10, userInfo: [NSLocalizedDescriptionKey: "Invalid host \(roleHost)"])
         }
@@ -344,6 +372,8 @@ public final class FleetController {
         let target = try resolveHostAlias(host)
         if host == "alpha" {
             return try await ssh.run(script, timeoutSec: timeoutSec)
+        } else if host == "zeta" {
+            return try await ssh.run("ssh -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=6 \(target) bash -s", stdinData: Data(script.utf8), timeoutSec: timeoutSec)
         } else {
             return try await ssh.run("ssh -o BatchMode=yes -o ConnectTimeout=6 \(target) bash -s", stdinData: Data(script.utf8), timeoutSec: timeoutSec)
         }
@@ -351,6 +381,12 @@ public final class FleetController {
 
     public func fetchFleetState(checkDuo: Bool, includeDeltaZeta: Bool = false) async -> (alpha: NodeLiveState, beta: NodeLiveState, delta: DeltaLiveState?, zeta: ZetaLiveState?, sshOk: Bool) {
         let cfg = FleetRuntimeConfig.shared
+        let duoZetaLine = cfg.refHost.isEmpty
+            ? ""
+            : """
+            echo '---DUOZ---'
+            ssh -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=3 \(cfg.refHost) 'sudo -n /usr/local/sbin/duo-window status 2>/dev/null | head -n 1 || echo LOCKED; sudo -n true 2>/dev/null && echo SUDO_OK || echo SUDO_NO' </dev/null 2>/dev/null || echo UNKNOWN
+            """
         let duoCmd = checkDuo
             ? """
             
@@ -361,11 +397,12 @@ public final class FleetController {
             ssh -o BatchMode=yes -o ConnectTimeout=3 \(cfg.secondaryHost) 'sudo -n /usr/local/sbin/duo-window status 2>/dev/null | head -n 1 || echo LOCKED' </dev/null 2>/dev/null || echo UNKNOWN
             echo '---DUOD---'
             ssh -o BatchMode=yes -o ConnectTimeout=3 \(cfg.chassisHost) 'sudo -n /usr/local/sbin/duo-window status 2>/dev/null | head -n 1 || echo LOCKED; sudo -n true 2>/dev/null && echo SUDO_OK || echo SUDO_NO' </dev/null 2>/dev/null || echo UNKNOWN
+            \(duoZetaLine)
             """
             : ""
         let refLine = cfg.refHost.isEmpty
             ? "true"
-            : "ssh -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=3 \(cfg.refHost) 'python3 -c \"import ctypes; nv=ctypes.CDLL(\\\"libnvidia-ml.so.1\\\"); nv.nvmlInit_v2(); c=ctypes.c_uint(); nv.nvmlDeviceGetCount_v2(ctypes.byref(c)); F=type(\\\"F\\\",(ctypes.Structure,),{\\\"_fields_\\\":[(\\\"v\\\",ctypes.c_uint),(\\\"f\\\",ctypes.c_uint),(\\\"s\\\",ctypes.c_uint)]}); [((lambda k: (nv.nvmlDeviceGetHandleByIndex_v2(k,ctypes.byref(h:=ctypes.c_void_p())), nv.nvmlDeviceGetTemperature(h,0,ctypes.byref(t:=ctypes.c_uint())), nv.nvmlDeviceGetFanSpeed(h,ctypes.byref(p:=ctypes.c_uint())), rc:=nv.nvmlDeviceGetFanSpeedRPM(h,ctypes.byref(i:=F((1<<24)|ctypes.sizeof(F),0,0))), print(f\\\"GPU={t.value}:{p.value}:{i.s if rc==0 else 0}\\\")))(k)) for k in range(c.value)]; nv.nvmlShutdown()\" 2>/dev/null || nvidia-smi --query-gpu=temperature.gpu,fan.speed --format=csv,noheader 2>/dev/null | sed \"s/ %//g; s/, */:/; s/^/GPU=/\"; cs=$(journalctl -u zeta-casefan -n 6 --no-pager 2>/dev/null | grep -oE \"duty [0-9]+% -> [0-9]+%.*\" | tail -n 1); [ -n \"$cs\" ] && echo \"CASE=$cs\"' </dev/null 2>/dev/null || true"
+            : "ssh -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=3 \(cfg.refHost) 'python3 -c \"import ctypes; nv=ctypes.CDLL(\\\"libnvidia-ml.so.1\\\"); nv.nvmlInit_v2(); c=ctypes.c_uint(); nv.nvmlDeviceGetCount_v2(ctypes.byref(c)); F=type(\\\"F\\\",(ctypes.Structure,),{\\\"_fields_\\\":[(\\\"v\\\",ctypes.c_uint),(\\\"f\\\",ctypes.c_uint),(\\\"s\\\",ctypes.c_uint)]}); [((lambda k: (nv.nvmlDeviceGetHandleByIndex_v2(k,ctypes.byref(h:=ctypes.c_void_p())), nv.nvmlDeviceGetTemperature(h,0,ctypes.byref(t:=ctypes.c_uint())), nv.nvmlDeviceGetFanSpeed(h,ctypes.byref(p:=ctypes.c_uint())), rc:=nv.nvmlDeviceGetFanSpeedRPM(h,ctypes.byref(i:=F((1<<24)|ctypes.sizeof(F),0,0))), print(f\\\"GPU={t.value}:{p.value}:{i.s if rc==0 else 0}\\\")))(k)) for k in range(c.value)]; nv.nvmlShutdown()\" 2>/dev/null || nvidia-smi --query-gpu=temperature.gpu,fan.speed --format=csv,noheader 2>/dev/null | sed \"s/ %//g; s/, */:/; s/^/GPU=/\"; cs=$(journalctl -u zeta-casefan -n 6 --no-pager 2>/dev/null | grep -oE \"duty [0-9]+% -> [0-9]+%.*\" | tail -n 1); [ -n \"$cs\" ] && echo \"CASE=$cs\"; grep -q \"coordinate_major_chord\" /usr/local/sbin/gpu-blower 2>/dev/null && echo \"MAJOR=1\" || echo \"MAJOR=0\"' </dev/null 2>/dev/null || true"
         let dzCmd = includeDeltaZeta
             ? #"""
 
@@ -403,10 +440,13 @@ public final class FleetController {
         }
         var dDuoUnlocked: Bool? = nil
         var dSudoReady: Bool? = nil
+        var zDuoUnlocked: Bool? = nil
+        var zSudoReady: Bool? = nil
         if checkDuo {
             let da = secs["DUOA"] ?? ""
             let db = secs["DUOB"] ?? ""
             let dd = secs["DUOD"] ?? ""
+            let dz = secs["DUOZ"] ?? ""
             a.duoUnlocked = da.contains("UNLOCKED")
             if db.contains("UNLOCKED") { b.duoUnlocked = true }
             else if db.contains("LOCKED") { b.duoUnlocked = false }
@@ -414,6 +454,10 @@ public final class FleetController {
             else if dd.contains("LOCKED") { dDuoUnlocked = false }
             if dd.contains("SUDO_OK") { dSudoReady = true }
             else if dd.contains("SUDO_NO") { dSudoReady = false }
+            if dz.contains("UNLOCKED") { zDuoUnlocked = true }
+            else if dz.contains("LOCKED") { zDuoUnlocked = false }
+            if dz.contains("SUDO_OK") { zSudoReady = true }
+            else if dz.contains("SUDO_NO") { zSudoReady = false }
         }
         var dOut: DeltaLiveState? = nil
         var zOut: ZetaLiveState? = nil
@@ -422,7 +466,10 @@ public final class FleetController {
             parsedD.duoUnlocked = dDuoUnlocked
             if let sReady = dSudoReady { parsedD.sudoReady = sReady }
             dOut = parsedD
-            zOut = parseZetaSection(secs["ZETA"] ?? "")
+            var parsedZ = parseZetaSection(secs["ZETA"] ?? "")
+            parsedZ.duoUnlocked = zDuoUnlocked
+            if let zReady = zSudoReady { parsedZ.sudoReady = zReady }
+            zOut = parsedZ
         }
         return (a, b, dOut, zOut, true)
     }
@@ -541,6 +588,8 @@ public final class FleetController {
                     st.reachable = true
                     st.caseDutyText = s
                 }
+            } else if line.hasPrefix("MAJOR=") {
+                st.majorDaemonInstalled = line.dropFirst(6).trimmingCharacters(in: .whitespaces) == "1"
             }
         }
         if maxT > 0 { st.gpuMaxTempC = maxT }
@@ -1130,6 +1179,121 @@ public final class FleetController {
         if res.code != 0 {
             throw NSError(domain: "FanSymphony.Apply", code: Int(res.code), userInfo: [NSLocalizedDescriptionKey: "Apply failed on \(host): \(res.stderr)"])
         }
+    }
+
+    public func applyZetaBlowerDuties(_ requestedDuties: [Int], autoRevertSec: Int = 0) async throws -> (applied: [Int], rpms: [Double]) {
+        let reqCsv = requestedDuties.map(String.init).joined(separator: ",")
+        let script = """
+        set -e
+        sudo -n /opt/gpu-tools/venv/bin/python - <<'PY'
+        import ctypes, time, pynvml
+        req = [int(x) for x in "\(reqCsv)".split(",") if x.strip()]
+        CURVE = [(80, 65), (84, 85), (87, 100), (100, 100)]
+        def interp(pts, x):
+            if x <= pts[0][0]: return pts[0][1]
+            if x >= pts[-1][0]: return pts[-1][1]
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                if x0 <= x <= x1:
+                    return y0 + (y1 - y0) * (x - x0) / float(x1 - x0)
+            return pts[-1][1]
+        pynvml.nvmlInit()
+        cnt = pynvml.nvmlDeviceGetCount()
+        applied = []
+        for idx in range(cnt):
+            h = pynvml.nvmlDeviceGetHandleByIndex(idx)
+            t = pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU)
+            live_pct = pynvml.nvmlDeviceGetFanSpeed(h)
+            curve_floor = 100 if t >= 87 else (int(round(interp(CURVE, t))) if t >= 80 else 0)
+            req_d = req[idx] if idx < len(req) else live_pct
+            safe_d = max(0, min(100, max(req_d, live_pct if t < 80 else 0, curve_floor)))
+            nf = pynvml.nvmlDeviceGetNumFans(h)
+            for f in range(nf):
+                pynvml.nvmlDeviceSetFanSpeed_v2(h, f, safe_d)
+            applied.append(safe_d)
+        time.sleep(1.2)
+        nv = ctypes.CDLL("libnvidia-ml.so.1")
+        class F(ctypes.Structure):
+            _fields_ = [("v", ctypes.c_uint), ("f", ctypes.c_uint), ("s", ctypes.c_uint)]
+        rpms = []
+        for idx in range(cnt):
+            h_ptr = ctypes.c_void_p()
+            nv.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(h_ptr))
+            info = F((1 << 24) | ctypes.sizeof(F), 0, 0)
+            rc = nv.nvmlDeviceGetFanSpeedRPM(h_ptr, ctypes.byref(info))
+            rpms.append(int(info.s) if rc == 0 else 0)
+        pynvml.nvmlShutdown()
+        print("APPLIED=" + ",".join(str(x) for x in applied))
+        print("RPMS=" + ",".join(str(x) for x in rpms))
+        PY
+        """
+        let res = try await runOnHost("zeta", script: script, timeoutSec: 25.0)
+        if res.code != 0 {
+            throw NSError(domain: "FanSymphony.Zeta", code: Int(res.code), userInfo: [NSLocalizedDescriptionKey: "Zeta blower apply failed: \(res.stderr) \(res.stdout)"])
+        }
+        if autoRevertSec > 0 {
+            let revertScript = """
+            sudo -n nohup bash -c 'sleep \(autoRevertSec); /opt/gpu-tools/venv/bin/python -c "import pynvml; pynvml.nvmlInit(); c=pynvml.nvmlDeviceGetCount(); [([pynvml.nvmlDeviceSetDefaultFanSpeed_v2(pynvml.nvmlDeviceGetHandleByIndex(i), f) for f in range(pynvml.nvmlDeviceGetNumFans(pynvml.nvmlDeviceGetHandleByIndex(i)))]) for i in range(c) if pynvml.nvmlDeviceGetTemperature(pynvml.nvmlDeviceGetHandleByIndex(i), 0) < 76]; pynvml.nvmlShutdown()" >/dev/null 2>&1 || true' </dev/null >/dev/null 2>&1 &
+            """
+            _ = try? await runOnHost("zeta", script: revertScript, timeoutSec: 12.0)
+        }
+        var applied: [Int] = []
+        var rpms: [Double] = []
+        for rawLine in res.stdout.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("APPLIED=") {
+                applied = line.dropFirst(8).split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            } else if line.hasPrefix("RPMS=") {
+                rpms = line.dropFirst(5).split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            }
+        }
+        return (applied, rpms)
+    }
+
+    public func restoreZetaAuto() async -> Bool {
+        let script = """
+        sudo -n /opt/gpu-tools/venv/bin/python - <<'PY'
+        import pynvml
+        pynvml.nvmlInit()
+        cnt = pynvml.nvmlDeviceGetCount()
+        for idx in range(cnt):
+            h = pynvml.nvmlDeviceGetHandleByIndex(idx)
+            if pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU) < 80:
+                for f in range(pynvml.nvmlDeviceGetNumFans(h)):
+                    try:
+                        pynvml.nvmlDeviceSetDefaultFanSpeed_v2(h, f)
+                    except Exception:
+                        pass
+        pynvml.nvmlShutdown()
+        PY
+        sudo -n bash -c 'systemctl is-active --quiet gpu-blower.service || systemctl start gpu-blower.service'
+        """
+        guard let res = try? await runOnHost("zeta", script: script, timeoutSec: 20.0) else {
+            return false
+        }
+        return res.code == 0
+    }
+
+    public func installZetaMajorDaemon(rollback: Bool = false) async -> (ok: Bool, message: String) {
+        let kitDir = FleetRuntimeConfig.shared.zetaBlowerKitDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kitDir.isEmpty else {
+            return (false, "Set zetaBlowerKitDir in Application Support fleet.json first")
+        }
+        let srcFile = rollback ? "gpu-blower.orig" : "gpu-blower"
+        let script = """
+        set -e
+        SRC="\(kitDir)/\(srcFile)"
+        [ -f "$SRC" ] || { echo "Missing $SRC"; exit 2; }
+        STAMP=$(date +%Y%m%dT%H%M%S)
+        sudo -n cp -a /usr/local/sbin/gpu-blower "/usr/local/sbin/gpu-blower.bak-${STAMP}"
+        sudo -n install -m 0755 "$SRC" /usr/local/sbin/gpu-blower
+        sudo -n systemctl restart gpu-blower.service
+        systemctl is-active gpu-blower.service
+        """
+        guard let res = try? await runOnHost("zeta", script: script, timeoutSec: 25.0) else {
+            return (false, "SSH failed running installer on Zeta")
+        }
+        let out = (res.stdout + " " + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (res.code == 0, out.isEmpty ? (res.code == 0 ? "active" : "failed") : out)
     }
 }
 

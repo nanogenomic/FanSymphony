@@ -672,6 +672,38 @@ struct DSPTestRunner {
         print(String(format: "Test24 Major Harmony PASSED (triad=%.1f [%@] vs chrom=%.1f [%@], p5=%.1f < tritone=%.1f)",
                      hMajor.score, hMajor.label, hChrom.score, hChrom.label, scP5.cost, scTritone.cost))
 
+        // 25. Zeta upward-only thermal floor & suggestZetaMajorChords sub-80C beat separation
+        check(AcousticEngine.zetaThermalFloor(tempC: 88.0, livePct: 80) == 100, "Zeta >=87C must enforce 100%")
+        check(AcousticEngine.zetaThermalFloor(tempC: 84.0, livePct: 70) == 85, "Zeta 84C floor must be 85%")
+        check(AcousticEngine.zetaThermalFloor(tempC: 74.0, livePct: 54) == 54, "Zeta <80C floor must preserve livePct 54%")
+
+        let zetaLiveTemps = [84.0, 74.0, 73.0, 81.0]
+        let zetaLivePcts = [85, 54, 54, 70]
+        let zetaLiveRpms = [2846.0, 1794.0, 1802.0, 2345.0]
+        let zetaCands = AcousticOptimizer.suggestZetaMajorChords(
+            tempsC: zetaLiveTemps,
+            livePcts: zetaLivePcts,
+            liveRpms: zetaLiveRpms,
+            roomObstacleHz: [1455.0],
+            majorHarmony: true,
+            maxCandidates: 6
+        )
+        check(!zetaCands.isEmpty, "suggestZetaMajorChords must return candidates")
+        let topZeta = zetaCands[0]
+        for i in 0..<4 {
+            check(topZeta.duties[i] >= topZeta.baseDuties[i] && topZeta.duties[i] <= 100,
+                  "Zeta GPU\(i) duty \(topZeta.duties[i])% must never drop below floor \(topZeta.baseDuties[i])%")
+        }
+        check(topZeta.duties[1] != topZeta.duties[2],
+              "Top Zeta chord must separate 54/54% unison beat on GPU1/GPU2, got \(topZeta.duties)")
+        let hotZeta = AcousticOptimizer.suggestZetaMajorChords(
+            tempsC: [87.0, 84.0, 81.0, 81.0],
+            livePcts: [100, 85, 70, 70],
+            liveRpms: [3360.0, 2856.0, 2352.0, 2352.0]
+        )
+        check((hotZeta.first?.duties[0] ?? 0) == 100, "Hot 87C Zeta GPU0 must remain pinned at 100%")
+        print("Test25 Zeta thermal floor & Major-Chord separation PASSED (top=\(topZeta.duties) [\(topZeta.chordSummary)] harmony=\(String(format: "%.0f", topZeta.harmonyScore))%)")
+
         print("ALL FANSYMPHONY TESTS PASSED")
     }
 }

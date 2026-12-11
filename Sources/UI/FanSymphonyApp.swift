@@ -75,7 +75,9 @@ final class FanSymphonyModel: ObservableObject {
     @Published var experimentLog: [ExperimentRecord] = []
     @Published var continuousExperiments: Bool = false
     @Published var experimentCycleCount: Int = 0
-    @Published var rightTabMode: Int = 0   // 0=α+β Chords, 1=Delta ↔ TT, 2=Experiments
+    @Published var rightTabMode: Int = 0   // 0=α+β, 1=Delta, 2=Zeta, 3=Experiments
+    @Published var zetaChordCandidates: [ZetaChordCandidate] = []
+    @Published var liveZetaClashSummary: String = ""
     @Published var historyBeatHz: [Double] = []
     @Published var historyDissonance: [Double] = []
     private var consecutiveAlertTicks: Int = 0
@@ -270,7 +272,13 @@ final class FanSymphonyModel: ObservableObject {
                 }
             }
         }
-        if let z = res.zeta { self.zetaState = z }
+        if let resZ = res.zeta {
+            var z = resZ
+            if !checkDuo && self.zetaState.duoUnlocked != nil { z.duoUnlocked = self.zetaState.duoUnlocked }
+            if !checkDuo && self.zetaState.sudoReady { z.sudoReady = true }
+            self.zetaState = z
+            self.recomputeZetaCandidates()
+        }
     }
 
     private func buildExtraFanHints(alphaRpm: Double? = nil, betaRpm: Double? = nil, overrideBlackholeRpms: [Double]? = nil) -> [FanRpmHint] {
@@ -557,8 +565,9 @@ final class FanSymphonyModel: ObservableObject {
             _ = await fleet.lockDuo("alpha")
             _ = await fleet.lockDuo("beta")
             _ = await fleet.lockDuo("delta")
+            _ = await fleet.lockDuo("zeta")
             await refreshFleet(checkDuo: true, includeDeltaZeta: true)
-            log("Duo LOCKED on alpha, beta & delta")
+            log("Duo LOCKED on alpha, beta, delta & zeta")
             isBusy = false
             busyLabel = ""
         }
@@ -566,12 +575,292 @@ final class FanSymphonyModel: ObservableObject {
 
     private func selectedHosts() -> [String] {
         switch target {
-        case .all: return ["alpha", "beta", "delta"]
+        case .all: return ["alpha", "beta", "delta", "zeta"]
         case .both: return ["alpha", "beta"]
         case .deltaTT, .delta: return ["delta"]
+        case .zeta: return ["zeta"]
         case .alpha: return ["alpha"]
         case .beta: return ["beta"]
         case .listenOnly: return []
+        }
+    }
+
+    func recomputeZetaCandidates() {
+        guard !zetaState.gpuTempsC.isEmpty, !zetaState.gpuFanPcts.isEmpty else {
+            zetaChordCandidates = []
+            liveZetaClashSummary = ""
+            return
+        }
+        let nonZetaObstacles: [Double] = snapshot?.topPeaks
+            .filter { !$0.sourceHint.contains("Zeta") && $0.freqHz > 120.0 && $0.freqHz <= 6500.0 }
+            .map(\.freqHz) ?? []
+        let cands = AcousticOptimizer.suggestZetaMajorChords(
+            tempsC: zetaState.gpuTempsC,
+            livePcts: zetaState.gpuFanPcts,
+            liveRpms: zetaState.gpuFanRpms,
+            roomObstacleHz: nonZetaObstacles,
+            majorHarmony: majorHarmonyMode,
+            maxCandidates: 6
+        )
+        zetaChordCandidates = cands
+
+        let bpfs: [Double] = zetaState.gpuFanRpms.filter { $0 > 400.0 }.map { $0 * 35.0 / 60.0 }
+        if bpfs.count >= 2 {
+            var minDf = Double.infinity
+            var bi = 0
+            var bj = 1
+            for i in 0..<bpfs.count {
+                for j in (i + 1)..<bpfs.count {
+                    let df = abs(bpfs[i] - bpfs[j])
+                    if df < minDf {
+                        minDf = df
+                        bi = i
+                        bj = j
+                    }
+                }
+            }
+            if minDf < 35.0 {
+                liveZetaClashSummary = String(format: "Beat G%d≈G%d (%.0fHz)", bi, bj, minDf)
+            } else {
+                let peaks = bpfs.enumerated().map { (idx, f) in
+                    TonalPeak(freqHz: f, levelDb: -50, levelDba: -48, snrDb: 20, inferredBladeCount: 35, inferredRpm: zetaState.gpuFanRpms[idx], sourceHint: "Zeta GPU\(idx) (35b)")
+                }
+                liveZetaClashSummary = AcousticEngine.evaluateRoomChordHarmony(peaks: peaks).label
+            }
+        } else {
+            liveZetaClashSummary = ""
+        }
+    }
+
+    func applyZetaCandidate(_ cand: ZetaChordCandidate) {
+        activeTask?.cancel()
+        activeTask = Task {
+            isBusy = true
+            busyLabel = "Applying Zeta Major Chord \(cand.duties.map(String.init).joined(separator: "/"))%..."
+            defer {
+                self.isBusy = false
+                self.busyLabel = ""
+            }
+            var hasSudo = await fleet.checkSudo("zeta")
+            if !hasSudo {
+                busyLabel = "Approve Duo push for Zeta..."
+                let unlock = await fleet.unlockDuo30m("zeta")
+                guard unlock.ok else {
+                    log("Zeta apply aborted — Duo locked: \(unlock.message)")
+                    return
+                }
+                hasSudo = true
+            }
+            guard hasSudo else { return }
+            do {
+                let res = try await fleet.applyZetaBlowerDuties(cand.duties)
+                log("Zeta applied \(res.applied.map(String.init).joined(separator: "/"))% (\(cand.chordSummary)) -> \(res.rpms.map { "\(Int($0))" }.joined(separator: "/")) RPM")
+                await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+            } catch {
+                log("Zeta apply failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func restoreZetaAuto() {
+        activeTask?.cancel()
+        activeTask = Task {
+            isBusy = true
+            busyLabel = "Restoring Zeta GPUs (<80°C) to Auto..."
+            defer {
+                self.isBusy = false
+                self.busyLabel = ""
+            }
+            let hasSudo = await fleet.checkSudo("zeta")
+            guard hasSudo else {
+                log("Unlock Zeta Duo 30m first to restore Auto")
+                return
+            }
+            let ok = await fleet.restoreZetaAuto()
+            log(ok ? "Zeta sub-80°C blowers restored to driver AUTO (gpu-blower active)" : "Zeta restore Auto failed")
+            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+        }
+    }
+
+    func installZetaMajorDaemon(rollback: Bool = false) {
+        activeTask?.cancel()
+        activeTask = Task {
+            isBusy = true
+            busyLabel = rollback ? "Rolling back Zeta gpu-blower..." : "Installing Zeta 24/7 Major-Chord daemon..."
+            defer {
+                self.isBusy = false
+                self.busyLabel = ""
+            }
+            var hasSudo = await fleet.checkSudo("zeta")
+            if !hasSudo {
+                let res = await fleet.unlockDuo30m("zeta")
+                guard res.ok else {
+                    log("Zeta daemon update aborted — Duo unlock failed: \(res.message)")
+                    return
+                }
+                hasSudo = true
+            }
+            guard hasSudo else { return }
+            let out = await fleet.installZetaMajorDaemon(rollback: rollback)
+            log("Zeta daemon \(rollback ? "rollback" : "install"): \(out.ok ? "OK" : "FAILED") (\(out.message))")
+            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+        }
+    }
+
+    func runZetaMajorChordHunt() {
+        activeTask?.cancel()
+        activeTask = Task {
+            isBusy = true
+            rightTabMode = 2
+            busyLabel = "Preparing Zeta 35-blade Major-Chord Hunt..."
+            defer {
+                self.isBusy = false
+                self.busyLabel = ""
+            }
+            if !micActive {
+                await startMic()
+                guard micActive else {
+                    log("Zeta Hunt aborted — microphone unavailable")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+            let hasSudo = await fleet.checkSudo("zeta")
+            if !hasSudo {
+                busyLabel = "Approve Duo push on phone for Zeta..."
+                log("Requesting Duo push for zeta (30m) — approve on phone...")
+                let res = await fleet.unlockDuo30m("zeta")
+                guard res.ok else {
+                    log("Zeta Hunt aborted — Duo unlock failed: \(res.message)")
+                    return
+                }
+                log("zeta Duo UNLOCKED (30m)")
+                await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+            }
+            _ = await executeZetaMajorChordHunt(autoApply: true)
+        }
+    }
+
+    @discardableResult
+    private func executeZetaMajorChordHunt(autoApply: Bool) async -> ZetaChordCandidate? {
+        await refreshFleet(checkDuo: false, includeDeltaZeta: true)
+        let nonZetaObs = snapshot?.topPeaks.filter { !$0.sourceHint.contains("Zeta") && $0.freqHz > 120.0 && $0.freqHz <= 6500.0 }.map(\.freqHz) ?? []
+        let cands = AcousticOptimizer.suggestZetaMajorChords(
+            tempsC: zetaState.gpuTempsC,
+            livePcts: zetaState.gpuFanPcts,
+            liveRpms: zetaState.gpuFanRpms,
+            roomObstacleHz: nonZetaObs,
+            majorHarmony: majorHarmonyMode,
+            maxCandidates: 6
+        )
+        self.zetaChordCandidates = cands
+        guard !cands.isEmpty else {
+            log("Zeta Hunt skipped — no Zeta GPU telemetry")
+            return nil
+        }
+
+        let engine = self.dsp
+        let baseSamples = mic.latestSamples(seconds: 3.5)
+        guard baseSamples.count >= 48_000 else { return nil }
+        let baseHints = buildExtraFanHints()
+        let aR0 = alphaState.cpuRpm
+        let bR0 = betaState.cpuRpm
+        let baseSnap = await Task.detached(priority: .userInitiated) {
+            engine.analyze(samples: baseSamples, sampleRate: 48_000.0, alphaRpmHint: aR0, betaRpmHint: bR0, extraFanHints: baseHints)
+        }.value
+        self.snapshot = baseSnap
+        self.chordHarmony = AcousticEngine.evaluateRoomChordHarmony(peaks: baseSnap.topPeaks)
+        let baseFull = AcousticEngine.computeWarbleHunterScore(snapshot: baseSnap, mode: .fullSpectrum)
+        let baseSwing = max(baseSnap.beatSwingDb, baseSnap.narrowbandSwingDb)
+
+        let baseDuties = cands[0].baseDuties
+        let trials = Array(cands.filter { $0.duties != baseDuties }.prefix(3))
+        if trials.isEmpty {
+            log("Zeta blowers already optimal/pinned — no upward chord moves needed")
+            return cands.first
+        }
+
+        var scoredList: [ZetaChordCandidate] = []
+        for (idx, cand) in trials.enumerated() {
+            if Task.isCancelled { break }
+            let dStr = cand.duties.map(String.init).joined(separator: "/")
+            busyLabel = "🎯 Zeta #\(idx + 1)/\(trials.count): \(dStr)% [\(cand.chordSummary)]"
+            do {
+                let res = try await fleet.applyZetaBlowerDuties(cand.duties)
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                let s = mic.latestSamples(seconds: 3.5)
+                guard s.count >= 48_000 else { continue }
+                var trialZ = zetaState
+                if res.rpms.count == trialZ.gpuFanRpms.count { trialZ.gpuFanRpms = res.rpms }
+                let hints = buildExtraFanHints()
+                let snap = await Task.detached(priority: .userInitiated) {
+                    engine.analyze(samples: s, sampleRate: 48_000.0, alphaRpmHint: aR0, betaRpmHint: bR0, extraFanHints: hints)
+                }.value
+                self.snapshot = snap
+                self.chordHarmony = AcousticEngine.evaluateRoomChordHarmony(peaks: snap.topPeaks)
+                self.roomDiagnosis = AcousticEngine.diagnoseRoomClashes(snapshot: snap)
+                let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
+                var updated = cand
+                updated.measuredScore = wh.score
+                updated.measuredDba = snap.splDba
+                updated.measuredSwingDb = max(snap.beatSwingDb, snap.narrowbandSwingDb)
+                scoredList.append(updated)
+                log(String(format: "Zeta %@%% [%@]: score %.1f (base %.1f) | swing %.1fdB | %.1f dBA",
+                           dStr, cand.chordSummary, wh.score, baseFull.score,
+                           max(snap.beatSwingDb, snap.narrowbandSwingDb), snap.splDba))
+            } catch {
+                log("Zeta trial \(dStr)% failed: \(error.localizedDescription)")
+            }
+        }
+
+        let sortedMeasured = scoredList.sorted { $0.effectiveCost < $1.effectiveCost }
+        var merged = sortedMeasured
+        for c in cands where !merged.contains(where: { $0.id == c.id }) {
+            merged.append(c)
+        }
+        self.zetaChordCandidates = merged
+
+        if let best = sortedMeasured.first, (best.measuredScore ?? baseFull.score) < baseFull.score - 0.8 {
+            if autoApply {
+                _ = try? await fleet.applyZetaBlowerDuties(best.duties)
+                await refreshFleet(checkDuo: false, includeDeltaZeta: true)
+            }
+            for sc in scoredList {
+                appendExperimentRecord(ExperimentRecord(
+                    phase: "Zeta Chord",
+                    hypothesis: "\(sc.chordSummary) (\(sc.note))",
+                    target: "Zeta",
+                    setting: sc.duties.map { "\($0)%" }.joined(separator: "/"),
+                    beforeScore: baseFull.score,
+                    afterScore: sc.measuredScore ?? baseFull.score,
+                    deltaDba: (sc.measuredDba ?? baseSnap.splDba) - baseSnap.splDba,
+                    deltaSwingDb: (sc.measuredSwingDb ?? baseSwing) - baseSwing,
+                    deltaHfWhine: 0,
+                    verdict: sc.id == best.id ? "KEPT" : "REVERTED"
+                ))
+            }
+            log("🎯 KEPT Zeta winner \(best.duties.map(String.init).joined(separator: "/"))% [\(best.chordSummary)]")
+            return best
+        } else {
+            _ = await fleet.restoreZetaAuto()
+            await refreshFleet(checkDuo: false, includeDeltaZeta: true)
+            for sc in scoredList {
+                appendExperimentRecord(ExperimentRecord(
+                    phase: "Zeta Chord",
+                    hypothesis: "\(sc.chordSummary) (\(sc.note))",
+                    target: "Zeta",
+                    setting: sc.duties.map { "\($0)%" }.joined(separator: "/"),
+                    beforeScore: baseFull.score,
+                    afterScore: sc.measuredScore ?? baseFull.score,
+                    deltaDba: (sc.measuredDba ?? baseSnap.splDba) - baseSnap.splDba,
+                    deltaSwingDb: (sc.measuredSwingDb ?? baseSwing) - baseSwing,
+                    deltaHfWhine: 0,
+                    verdict: "REVERTED"
+                ))
+            }
+            log(String(format: "Zeta hunt kept baseline AUTO (trials did not beat baseline %.1f)", baseFull.score))
+            return nil
         }
     }
 
@@ -1285,7 +1574,7 @@ final class FanSymphonyModel: ObservableObject {
         var audited: [DeltaTTCandidate] = []
         var baselineRow: DeltaTTCandidate? = nil
 
-        for (idx, var cand) in analytical.enumerated() {
+        for (idx, cand) in analytical.enumerated() {
             if Task.isCancelled { break }
             busyLabel = "Delta↔TT #\(idx + 1)/\(analytical.count): Case z0=\(cand.z0)% Noctua z1=\(cand.z1)%"
             do {
@@ -2168,9 +2457,30 @@ final class FanSymphonyModel: ObservableObject {
             await refreshFleet(checkDuo: true, includeDeltaZeta: true)
             let baseSnap = snapshot
 
+            var zetaUnlockedForFleet = false
             for h in hosts {
                 if Task.isCancelled { return }
                 let hasSudo = await fleet.checkSudo(h)
+                if h == "zeta" {
+                    if hasSudo {
+                        zetaUnlockedForFleet = true
+                    } else {
+                        busyLabel = "Approve Duo push on phone for Zeta..."
+                        log("Requesting Duo push for zeta (30m) — approve on phone...")
+                        let res = await fleet.unlockDuo30m("zeta")
+                        if res.ok {
+                            zetaUnlockedForFleet = true
+                            log("zeta Duo UNLOCKED (30m)")
+                            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+                        } else if hosts.count == 1 {
+                            log("Full-Fleet Hunt aborted — zeta Duo unlock failed: \(res.message)")
+                            return
+                        } else {
+                            log("Zeta skipped (Duo locked) — continuing α+β+δ hunt")
+                        }
+                    }
+                    continue
+                }
                 if !hasSudo {
                     busyLabel = "Approve Duo push on phone for \(h.capitalized)..."
                     log("Requesting Duo push for \(h) (30m) — approve on phone...")
@@ -2189,6 +2499,9 @@ final class FanSymphonyModel: ObservableObject {
             }
             if huntDelta && !Task.isCancelled {
                 await executeDeltaWarbleHunt(autoApply: true)
+            }
+            if hosts.contains("zeta") && zetaUnlockedForFleet && !Task.isCancelled {
+                _ = await executeZetaMajorChordHunt(autoApply: true)
             }
 
             await restorePausedHosts()
@@ -2234,6 +2547,7 @@ final class FanSymphonyModel: ObservableObject {
         let hosts = selectedHosts()
         let cpuHosts = selectedCpuHosts()
         let allowDelta = hosts.contains("delta")
+        let allowZeta = hosts.contains("zeta")
         guard !hosts.isEmpty else {
             log("Switch Target off 'Listen Only' before running experiments")
             return
@@ -2241,7 +2555,7 @@ final class FanSymphonyModel: ObservableObject {
         activeTask?.cancel()
         activeTask = Task {
             isBusy = true
-            rightTabMode = 2
+            rightTabMode = 3
             busyLabel = "Starting closed-loop experiment cycle..."
             defer {
                 Task { await self.restorePausedHosts() }
@@ -2280,6 +2594,9 @@ final class FanSymphonyModel: ObservableObject {
             let alphaSudo = await fleet.checkSudo("alpha")
             let alphaReady = cpuHosts.contains("alpha") && alphaSudo
             let betaSudo = await fleet.checkSudo("beta")
+            let betaReady = cpuHosts.contains("beta") && betaSudo
+            let zetaSudo = allowZeta ? await fleet.checkSudo("zeta") : false
+            let zetaReady = allowZeta && zetaState.reachable && (zetaSudo || zetaState.duoUnlocked == true)
             let betaReady = cpuHosts.contains("beta") && betaSudo
 
             if !cpuHosts.isEmpty && !alphaReady && !betaReady {
@@ -2560,15 +2877,82 @@ final class FanSymphonyModel: ObservableObject {
                 await restorePausedHosts()
             }
 
-            // --- Part 3: Unmovable / Read-Only Hardware Causal Attribution ---
+            // --- Part 2b: Zeta 35b Blower Upward-Only Major-Chord Experiments ---
+            if zetaReady && !Task.isCancelled {
+                let nonZetaObs = baseSnap.topPeaks
+                    .filter { !$0.sourceHint.contains("Zeta") && $0.freqHz > 120.0 && $0.freqHz <= 6500.0 }
+                    .map(\.freqHz)
+                let zCands = AcousticOptimizer.suggestZetaMajorChords(
+                    tempsC: zetaState.gpuTempsC,
+                    livePcts: zetaState.gpuFanPcts,
+                    liveRpms: zetaState.gpuFanRpms,
+                    roomObstacleHz: nonZetaObs,
+                    majorHarmony: majorHarmonyMode,
+                    maxCandidates: 5
+                )
+                let baseDuties = zCands.first?.baseDuties ?? zetaState.gpuFanPcts
+                let zTrials = Array(zCands.filter { $0.duties != baseDuties }.prefix(2))
+                struct ZTrialRes {
+                    let cand: ZetaChordCandidate
+                    let score: Double
+                    let snap: AcousticSnapshot
+                }
+                var zResults: [ZTrialRes] = []
+                for (idx, zc) in zTrials.enumerated() {
+                    if Task.isCancelled { break }
+                    let dStr = zc.duties.map(String.init).joined(separator: "/")
+                    busyLabel = "🧪 Exp Zeta \(idx + 1)/\(zTrials.count): \(dStr)% [\(zc.chordSummary)]"
+                    do {
+                        _ = try await fleet.applyZetaBlowerDuties(zc.duties)
+                        try? await Task.sleep(nanoseconds: 3_500_000_000)
+                        let s = mic.latestSamples(seconds: 3.5)
+                        guard s.count >= 48_000 else { continue }
+                        let hints = buildExtraFanHints()
+                        let snap = await Task.detached(priority: .userInitiated) {
+                            engine.analyze(samples: s, sampleRate: 48_000.0, alphaRpmHint: aRpm0, betaRpmHint: bRpm0, extraFanHints: hints)
+                        }.value
+                        let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
+                        let swingDrop = baseSwing - max(snap.beatSwingDb, snap.narrowbandSwingDb)
+                        bestOverallSwingDrop = max(bestOverallSwingDrop, swingDrop)
+                        zResults.append(ZTrialRes(cand: zc, score: wh.score, snap: snap))
+                    } catch {
+                        log("🧪 Zeta trial \(dStr)% error: \(error.localizedDescription)")
+                    }
+                }
+                let bestZ = zResults.min(by: { $0.score < $1.score })
+                let keepZ = (bestZ != nil) && (bestZ!.score < baseFull.score - 0.8)
+                for zr in zResults {
+                    let isWin = keepZ && zr.cand.id == bestZ?.cand.id
+                    appendExperimentRecord(ExperimentRecord(
+                        phase: "Zeta Chord",
+                        hypothesis: "\(zr.cand.chordSummary) (\(zr.cand.note))",
+                        target: "Zeta",
+                        setting: zr.cand.duties.map { "\($0)%" }.joined(separator: "/"),
+                        beforeScore: baseFull.score,
+                        afterScore: zr.score,
+                        deltaDba: zr.snap.splDba - baseSnap.splDba,
+                        deltaSwingDb: max(zr.snap.beatSwingDb, zr.snap.narrowbandSwingDb) - baseSwing,
+                        deltaHfWhine: zr.snap.hfWhineScore - baseSnap.hfWhineScore,
+                        verdict: isWin ? "KEPT" : "REVERTED"
+                    ))
+                }
+                if keepZ, let winZ = bestZ {
+                    _ = try? await fleet.applyZetaBlowerDuties(winZ.cand.duties)
+                    log("🧪 KEPT Zeta chord \(winZ.cand.duties.map(String.init).joined(separator: "/"))% (score \(String(format: "%.1f → %.1f", baseFull.score, winZ.score)))")
+                } else if !zResults.isEmpty {
+                    _ = await fleet.restoreZetaAuto()
+                }
+            }
+
+            // --- Part 3: Unmovable / Locked Hardware Causal Attribution ---
             if let inter = baseSnap.dominantInterference, bestOverallSwingDrop < 2.0 {
                 let sText = "\(inter.source1) \(inter.source2)"
-                if sText.contains("Zeta") || sText.contains("PSU") {
+                if (!zetaReady && sText.contains("Zeta")) || sText.contains("PSU") {
                     appendExperimentRecord(ExperimentRecord(
                         phase: "Causal Probe",
                         hypothesis: String(format: "%.2f Hz beat (%.1f dB @ %.0fHz) tracks %@", inter.beatHz, inter.swingDb, inter.carrierHz, sText.trimmingCharacters(in: .whitespaces)),
-                        target: sText.contains("Zeta") ? "Zeta (RO)" : "PSU (Fixed)",
-                        setting: "Not movable by α/β/δ sweeps",
+                        target: sText.contains("Zeta") ? "Zeta (Locked)" : "PSU (Fixed)",
+                        setting: sText.contains("Zeta") ? "Unlock Zeta Duo 30m to tune" : "Not movable by α/β/δ sweeps",
                         beforeScore: baseFull.score,
                         afterScore: baseFull.score,
                         deltaDba: 0,
@@ -2778,7 +3162,7 @@ struct ContentView: View {
                     .font(.title2)
                     .foregroundColor(.cyan)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("FanSymphony v2.1").font(.headline).bold()
+                    Text("FanSymphony v2.2").font(.headline).bold()
                     Text("Full-Spectrum Major-Chord Hunter & Fleet Coordinator").font(.caption).foregroundColor(.secondary)
                 }
             }
@@ -2800,11 +3184,15 @@ struct ContentView: View {
             .onChange(of: model.target) { _, newTarget in
                 if newTarget == .deltaTT || newTarget == .delta {
                     model.chordTabIsDeltaTT = true
-                    if model.rightTabMode != 2 { model.rightTabMode = 1 }
+                    if model.rightTabMode != 3 { model.rightTabMode = 1 }
                     model.recomputeDeltaTTCandidates()
+                } else if newTarget == .zeta {
+                    model.chordTabIsDeltaTT = false
+                    if model.rightTabMode != 3 { model.rightTabMode = 2 }
+                    model.recomputeZetaCandidates()
                 } else if newTarget == .both || newTarget == .alpha || newTarget == .beta {
                     model.chordTabIsDeltaTT = false
-                    if model.rightTabMode != 2 { model.rightTabMode = 0 }
+                    if model.rightTabMode != 3 { model.rightTabMode = 0 }
                 }
             }
 
@@ -3121,7 +3509,7 @@ struct ContentView: View {
                 }
                 HStack(spacing: 8) {
                     deltaControlCard(model.deltaState)
-                    zetaReadOnlyBadge(model.zetaState)
+                    zetaControlCard(model.zetaState)
                 }
             }
             .padding(8)
@@ -3168,11 +3556,14 @@ struct ContentView: View {
 
                 HStack(spacing: 8) {
                     let isDeltaOnly = (model.target == .deltaTT || model.target == .delta)
+                    let isZetaOnly = (model.target == .zeta)
                     let isCpuTarget = (model.target == .both || model.target == .alpha || model.target == .beta)
-                    let primaryLabel = isDeltaOnly ? "✨ Hunt Delta ↔ TT" : (isCpuTarget ? "✨ Hunt α+β Warble & HF" : "✨ Full-Fleet Hunt (α+β+δ)")
+                    let primaryLabel = isDeltaOnly ? "✨ Hunt Delta ↔ TT" : (isZetaOnly ? "✨ Hunt Zeta Chord (35b)" : (isCpuTarget ? "✨ Hunt α+β Warble & HF" : "✨ Full-Fleet Hunt (α+β+δ+ζ)"))
                     Button(action: {
                         if isDeltaOnly {
                             model.runDeltaWarbleHunter()
+                        } else if isZetaOnly {
+                            model.runZetaMajorChordHunt()
                         } else if isCpuTarget {
                             model.runAlphaBetaWarbleHunter()
                         } else {
@@ -3185,7 +3576,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .tint(isDeltaOnly ? .orange : .mint)
+                    .tint(isDeltaOnly ? .orange : (isZetaOnly ? .pink : .mint))
                     .disabled(model.isBusy || model.target == .listenOnly)
 
                     if model.isBusy {
@@ -3197,9 +3588,9 @@ struct ContentView: View {
                 }
 
                 if !model.isBusy {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Button(action: { model.runActiveExperimentCycle() }) {
-                            Label("🧪 Run Experiments", systemImage: "flask.fill")
+                            Label("🧪 Exp", systemImage: "flask.fill")
                                 .font(.caption.bold())
                                 .frame(maxWidth: .infinity)
                         }
@@ -3209,21 +3600,30 @@ struct ContentView: View {
                         .disabled(model.target == .listenOnly)
 
                         Button(action: { model.runAlphaBetaWarbleHunter() }) {
-                            Label("🎯 α+β HF", systemImage: "waveform.and.magnifyingglass")
+                            Label("🎯 α+β", systemImage: "waveform.and.magnifyingglass")
                                 .font(.caption.bold())
                         }
                         .buttonStyle(.bordered)
                         .tint(.cyan)
                         .controlSize(.small)
-                        .disabled(model.target == .listenOnly || model.target == .delta || model.target == .deltaTT)
+                        .disabled(model.target == .listenOnly || model.target == .delta || model.target == .deltaTT || model.target == .zeta)
 
                         Button(action: { model.runDeltaWarbleHunter() }) {
-                            Label("🎯 Delta", systemImage: "scope")
+                            Label("🎯 δ", systemImage: "scope")
                                 .font(.caption.bold())
                         }
                         .buttonStyle(.bordered)
                         .tint(.yellow)
                         .controlSize(.small)
+
+                        Button(action: { model.runZetaMajorChordHunt() }) {
+                            Label("🎯 ζ", systemImage: "dial.high.fill")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.pink)
+                        .controlSize(.small)
+                        .disabled(model.target == .listenOnly)
                     }
                 }
 
@@ -3331,31 +3731,43 @@ struct ContentView: View {
             .background(Color(white: 0.12))
             .cornerRadius(10)
 
-            // Ranked candidate chords + Synthesized 7-rung scaling curves OR Delta ↔ TT Harmonic Chords OR Experiments
+            // Ranked candidate chords + Synthesized 7-rung scaling curves OR Delta ↔ TT OR Zeta OR Experiments
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Picker("Mode", selection: $model.rightTabMode) {
-                        Text("α+β Chords").tag(0)
-                        Text("Delta ↔ TT").tag(1)
-                        Text("🧪 Experiments (\(model.experimentLog.count))").tag(2)
+                        Text("α+β").tag(0)
+                        Text("Delta").tag(1)
+                        Text("Zeta").tag(2)
+                        Text("🧪 Exp (\(model.experimentLog.count))").tag(3)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 265)
+                    .frame(width: 280)
                     .onChange(of: model.rightTabMode) { _, newMode in
                         if newMode == 0 { model.chordTabIsDeltaTT = false }
                         else if newMode == 1 { model.chordTabIsDeltaTT = true }
                     }
                     .onChange(of: model.chordTabIsDeltaTT) { _, isDelta in
-                        if model.rightTabMode != 2 {
+                        if model.rightTabMode == 0 || model.rightTabMode == 1 {
                             model.rightTabMode = isDelta ? 1 : 0
                         }
                     }
 
                     Spacer()
-                    if model.rightTabMode == 2 {
+                    if model.rightTabMode == 3 {
                         Button("Clear") { model.clearExperimentLog() }
                             .buttonStyle(.bordered).controlSize(.small)
                             .disabled(model.experimentLog.isEmpty)
+                    } else if model.rightTabMode == 2 {
+                        Button("Recompute") { model.recomputeZetaCandidates() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                            .disabled(model.isBusy)
+                        if let bestZ = model.zetaChordCandidates.first, bestZ.duties != bestZ.baseDuties {
+                            Button("Apply \(bestZ.duties.map(String.init).joined(separator: "/"))%") {
+                                model.applyZetaCandidate(bestZ)
+                            }
+                            .buttonStyle(.borderedProminent).tint(.pink).controlSize(.small)
+                            .disabled(model.isBusy || !(model.zetaState.duoUnlocked == true || model.zetaState.sudoReady))
+                        }
                     } else if model.rightTabMode == 1 {
                         Button("Recompute") { model.recomputeDeltaTTCandidates() }
                             .buttonStyle(.bordered).controlSize(.small)
@@ -3372,15 +3784,15 @@ struct ContentView: View {
                             model.applyWinner(best)
                         }
                         .buttonStyle(.borderedProminent).tint(.green).controlSize(.small)
-                        .disabled(model.isBusy || model.target == .listenOnly || model.target == .delta || model.target == .deltaTT)
+                        .disabled(model.isBusy || model.target == .listenOnly || model.target == .delta || model.target == .deltaTT || model.target == .zeta)
                     }
                 }
-                if model.rightTabMode == 2 {
+                if model.rightTabMode == 3 {
                     if model.experimentLog.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("No active experiments yet.")
                                 .font(.caption).bold()
-                            Text("Click 🧪 Run Experiments (or flip Auto-Experiment ON) to test 1% Delta nudges, α/β CaseSpread, and Beta detunes with automatic Keep/Revert and causal source attribution.")
+                            Text("Click 🧪 Exp (or flip Auto-Experiment ON) to test Delta, α/β CaseSpread, and Zeta upward-only Major chords with Keep/Revert.")
                                 .font(.caption2).foregroundColor(.secondary)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -3409,6 +3821,73 @@ struct ContentView: View {
                                     .background(Color(white: 0.16))
                                     .cornerRadius(6)
                                 }
+                            }
+                        }
+                    }
+                } else if model.rightTabMode == 2 {
+                    let zUnlocked = (model.zetaState.duoUnlocked == true || model.zetaState.sudoReady)
+                    HStack(spacing: 6) {
+                        Button("🎯 Hunt Zeta") { model.runZetaMajorChordHunt() }
+                            .buttonStyle(.borderedProminent).tint(.pink).controlSize(.mini)
+                            .disabled(model.isBusy)
+                        Button("Restore Auto") { model.restoreZetaAuto() }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                            .disabled(model.isBusy || !zUnlocked)
+                        if !FleetRuntimeConfig.shared.zetaBlowerKitDir.isEmpty {
+                            Button(model.zetaState.majorDaemonInstalled ? "Rollback 24/7" : "Install 24/7") {
+                                model.installZetaMajorDaemon(rollback: model.zetaState.majorDaemonInstalled)
+                            }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                            .tint(model.zetaState.majorDaemonInstalled ? .orange : .mint)
+                            .disabled(model.isBusy)
+                        }
+                        Spacer()
+                        if !zUnlocked {
+                            Text("Unlock Zeta 30m to apply").font(.system(size: 9)).foregroundColor(.orange)
+                        }
+                    }
+                    if !model.zetaState.gpuTempsC.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(0..<min(4, model.zetaState.gpuTempsC.count), id: \.self) { idx in
+                                let t = Int(model.zetaState.gpuTempsC[idx])
+                                let p = idx < model.zetaState.gpuFanPcts.count ? model.zetaState.gpuFanPcts[idx] : 0
+                                let r = idx < model.zetaState.gpuFanRpms.count ? model.zetaState.gpuFanRpms[idx] : 0
+                                let bpf = r * 35.0 / 60.0
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("G\(idx): \(t)°C \(p)%").font(.system(size: 9.5, design: .monospaced)).bold()
+                                    Text(r > 400 ? String(format: "%.0fHz %@", bpf, AcousticEngine.musicalNote(forHz: bpf)) : "--")
+                                        .font(.system(size: 8.5, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
+                                }
+                                .padding(.horizontal, 5).padding(.vertical, 3)
+                                .background(Color(white: 0.16)).cornerRadius(5)
+                            }
+                        }
+                    }
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(model.zetaChordCandidates) { zc in
+                                let dStr = zc.duties.map { "\($0)%" }.joined(separator: "/")
+                                HStack(spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("\(dStr)  [\(zc.chordSummary)]")
+                                            .font(.caption).bold()
+                                        if let mScore = zc.measuredScore {
+                                            Text(String(format: "LIVE score %.1f • swing %.1f dB • %.1f dBA",
+                                                        mScore, zc.measuredSwingDb ?? 0, zc.measuredDba ?? 0))
+                                                .font(.caption2).foregroundColor(.green).lineLimit(1)
+                                        } else {
+                                            Text(String(format: "Harmony %.0f%% • %@", zc.harmonyScore, zc.note))
+                                                .font(.system(size: 9.5, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    Button("Apply") { model.applyZetaCandidate(zc) }
+                                        .buttonStyle(.bordered).controlSize(.mini)
+                                        .disabled(model.isBusy || !zUnlocked)
+                                }
+                                .padding(6)
+                                .background(Color(white: 0.16))
+                                .cornerRadius(6)
                             }
                         }
                     }
@@ -3641,7 +4120,7 @@ struct ContentView: View {
         .cornerRadius(8)
     }
 
-    private func zetaReadOnlyBadge(_ z: ZetaLiveState) -> some View {
+    private func zetaControlCard(_ z: ZetaLiveState) -> some View {
         let rpmText = z.gpuFanRpms.isEmpty
             ? "--"
             : z.gpuFanRpms.map { "\(Int($0))" }.joined(separator: "/") + " RPM"
@@ -3649,12 +4128,28 @@ struct ContentView: View {
             ? "--"
             : z.gpuFanPcts.map { "\($0)%" }.joined(separator: "/")
         let maxT = z.gpuMaxTempC.map { " • \(Int($0))°C" } ?? ""
-        return VStack(alignment: .leading, spacing: 2) {
+        let unlocked = (z.duoUnlocked == true || z.sudoReady)
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Circle().fill(z.reachable ? Color.green : Color.gray).frame(width: 6, height: 6)
                 Text("Zeta").font(.caption2).bold()
+                if z.majorDaemonInstalled {
+                    Text("24/7")
+                        .font(.system(size: 8, weight: .bold))
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Color.mint.opacity(0.22))
+                        .foregroundColor(.mint)
+                        .cornerRadius(3)
+                }
                 Spacer()
-                Text("Read-Only").font(.system(size: 8, weight: .semibold)).foregroundColor(.secondary)
+                if z.duoUnlocked != nil || z.sudoReady {
+                    Text(unlocked ? "DUO OPEN" : "LOCKED")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(unlocked ? Color.green.opacity(0.25) : Color.orange.opacity(0.25))
+                        .foregroundColor(unlocked ? .green : .orange)
+                        .cornerRadius(4)
+                }
             }
             Text("RPM: \(rpmText)")
                 .font(.system(size: 10, design: .monospaced))
@@ -3663,11 +4158,32 @@ struct ContentView: View {
                 .font(.system(size: 9.5, design: .monospaced))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
-            if !z.caseDutyText.isEmpty {
+            if !model.liveZetaClashSummary.isEmpty {
+                let isBeat = model.liveZetaClashSummary.contains("Beat") || model.liveZetaClashSummary.contains("Chromatic")
+                Text(model.liveZetaClashSummary)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundColor(isBeat ? .orange : .green)
+                    .lineLimit(1)
+            } else if !z.caseDutyText.isEmpty {
                 Text(z.caseDutyText)
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
+            }
+            HStack(spacing: 4) {
+                if !unlocked {
+                    Button("Unlock Zeta 30m") { model.unlockDuo("zeta") }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                        .disabled(model.isBusy)
+                } else {
+                    Button("🎯 Chord") { model.runZetaMajorChordHunt() }
+                        .buttonStyle(.bordered).controlSize(.mini).tint(.pink)
+                        .disabled(model.isBusy)
+                    Button("Auto") { model.restoreZetaAuto() }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                        .disabled(model.isBusy)
+                }
+                Spacer()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
