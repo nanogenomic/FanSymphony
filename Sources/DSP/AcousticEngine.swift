@@ -98,6 +98,17 @@ public struct ChordHarmonySummary: Codable, Hashable {
     public let isMajorConsonant: Bool
 }
 
+public struct ZoneAcousticAssessment: Codable, Hashable {
+    public let zoneName: String
+    public let isQuietMaxCool: Bool
+    public let recommendedMinDuty: Int
+    public let recommendedTargetDuty: Int
+    public let deltaDbaAcrossSweep: Double
+    public let zonePeakMaxDba: Double?
+    public let referenceLoudZoneDeltaDba: Double?
+    public let reason: String
+}
+
 public struct CalibrationStep: Codable, Hashable, Identifiable {
     public var id: String { "\(host)-\(pwm)" }
     public let host: String
@@ -1256,6 +1267,68 @@ public final class AcousticEngine {
         let curve: [[Double]] = [[80.0, 65.0], [84.0, 85.0], [87.0, 100.0], [100.0, 100.0]]
         let curveFloor = tempC >= 80.0 ? Int(round(interpolateTable(curve, x: tempC))) : 0
         return max(0, min(100, max(livePct, curveFloor)))
+    }
+
+    /// Autodetects whether a cooling zone (e.g. Delta's Noctua CPU zone1) is acoustically negligible
+    /// compared to loud case fans and therefore should be pinned at 100% for maximum thermal headroom.
+    public static func classifyCoolingZoneAcousticImpact(
+        zoneName: String,
+        sweepPoints: [(duty: Int, splDba: Double, swingDb: Double, score: Double, zonePeakDba: Double?)],
+        referenceLoudZoneDeltaDba: Double? = nil
+    ) -> ZoneAcousticAssessment {
+        let sorted = sweepPoints.sorted { $0.duty < $1.duty }
+        guard let lo = sorted.first, let hi = sorted.last, !sorted.isEmpty else {
+            return ZoneAcousticAssessment(
+                zoneName: zoneName,
+                isQuietMaxCool: true,
+                recommendedMinDuty: 100,
+                recommendedTargetDuty: 100,
+                deltaDbaAcrossSweep: 0.0,
+                zonePeakMaxDba: nil,
+                referenceLoudZoneDeltaDba: referenceLoudZoneDeltaDba,
+                reason: "\(zoneName): insufficient sweep data — defaulting to 100% max cooling"
+            )
+        }
+        let splRise = hi.splDba - lo.splDba
+        let deltaDba = (sorted.map(\.splDba).max() ?? hi.splDba) - (sorted.map(\.splDba).min() ?? lo.splDba)
+        let swingRise = hi.swingDb - lo.swingDb
+        let maxPeak = sorted.compactMap(\.zonePeakDba).max()
+        let quietVsRef: Bool
+        if let refDba = referenceLoudZoneDeltaDba, refDba >= 1.5 {
+            quietVsRef = deltaDba <= 0.35 * refDba
+        } else {
+            quietVsRef = deltaDba <= 1.2
+        }
+        let isQuietMaxCool = (splRise <= 0.8) && ((maxPeak ?? -95.0) <= -58.0) && (swingRise <= 2.0) && quietVsRef
+        if isQuietMaxCool {
+            let peakTxt = maxPeak.map { String(format: ", peak %.1f dBA", $0) } ?? ""
+            let refTxt = referenceLoudZoneDeltaDba.map { String(format: " vs ref Δ%.1f dBA", $0) } ?? ""
+            return ZoneAcousticAssessment(
+                zoneName: zoneName,
+                isQuietMaxCool: true,
+                recommendedMinDuty: 100,
+                recommendedTargetDuty: 100,
+                deltaDbaAcrossSweep: deltaDba,
+                zonePeakMaxDba: maxPeak,
+                referenceLoudZoneDeltaDba: referenceLoudZoneDeltaDba,
+                reason: String(format: "%@ silent across %d→%d%% (Δ%.2f dBA%@%@) — pin 100%% max cool",
+                               zoneName, lo.duty, hi.duty, deltaDba, peakTxt, refTxt)
+            )
+        } else {
+            let best = sorted.min(by: { $0.score < $1.score }) ?? hi
+            let peakTxt = maxPeak.map { String(format: ", peak %.1f dBA", $0) } ?? ""
+            return ZoneAcousticAssessment(
+                zoneName: zoneName,
+                isQuietMaxCool: false,
+                recommendedMinDuty: max(75, best.duty - 5),
+                recommendedTargetDuty: best.duty,
+                deltaDbaAcrossSweep: deltaDba,
+                zonePeakMaxDba: maxPeak,
+                referenceLoudZoneDeltaDba: referenceLoudZoneDeltaDba,
+                reason: String(format: "%@ audible (+%.1f dBA across %d→%d%%%@) — tune to %d%%",
+                               zoneName, splRise, lo.duty, hi.duty, peakTxt, best.duty)
+            )
+        }
     }
 
     /// Isolates acoustic roughness, beating, HF harmonic clashes (1x..4x BPF), and band loudness

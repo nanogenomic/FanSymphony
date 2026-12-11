@@ -106,7 +106,8 @@ final class FanSymphonyModel: ObservableObject {
     @Published var manualAlphaPwm: Double = 74
     @Published var manualBetaPwm: Double = 57
     @Published var manualDeltaZ0: Double = 8
-    @Published var manualDeltaZ1: Double = 90
+    @Published var manualDeltaZ1: Double = 100
+    @Published var deltaNoctuaAssessment: ZoneAcousticAssessment? = nil
     @Published var autoStartedOnce: Bool = false
     @Published var showAdvanced: Bool = false
     @Published var dominantSourceBanner: String = ""
@@ -1944,6 +1945,7 @@ final class FanSymphonyModel: ObservableObject {
 
     func setDeltaQuietCap(maxZ0: Int) {
         let z1Auto = deltaState.z1AutoEnabled ?? true
+        let hold100 = deltaNoctuaAssessment?.isQuietMaxCool ?? !z1Auto
         activeTask?.cancel()
         activeTask = Task {
             isBusy = true
@@ -1954,10 +1956,11 @@ final class FanSymphonyModel: ObservableObject {
                 return
             }
             do {
-                try await fleet.applyDeltaPolicy(z0Max: maxZ0, z1Auto: z1Auto, z1Fixed: z1Auto ? 75 : Int(round(manualDeltaZ1)))
+                let z1Target = hold100 ? 100 : (z1Auto ? 90 : Int(round(manualDeltaZ1)))
+                try await fleet.applyDeltaPolicy(z0Max: maxZ0, z1Auto: z1Auto && !hold100, z1Fixed: z1Target, z1Min: hold100 ? 100 : 85)
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 await refreshFleet(checkDuo: false, includeDeltaZeta: true)
-                log("Updated Delta 24/7 Case ceiling: 8–\(maxZ0)% (Noctua Auto=\(z1Auto ? "ON" : "OFF"))")
+                log("Updated Delta 24/7 Case ceiling: 8–\(maxZ0)% (Noctua=\(hold100 ? "100% MAX" : (z1Auto ? "Auto" : "\(z1Target)%")))")
             } catch {
                 log("Delta policy error: \(error.localizedDescription)")
             }
@@ -1969,17 +1972,18 @@ final class FanSymphonyModel: ObservableObject {
         activeTask?.cancel()
         activeTask = Task {
             isBusy = true
-            busyLabel = "Setting Delta Noctua z1 Auto → \(enabled ? "75–100%" : "Fixed")..."
+            busyLabel = enabled ? "Setting Delta Noctua z1 → Auto (85–100%)..." : "Pinning Delta Noctua z1 → 100% Max Cool..."
             defer { isBusy = false; busyLabel = "" }
             guard await fleet.checkSudo("delta") else {
                 log("Delta sudo LOCKED")
                 return
             }
             do {
-                try await fleet.applyDeltaPolicy(z0Max: z0Max, z1Auto: enabled, z1Fixed: enabled ? 75 : Int(round(manualDeltaZ1)))
+                if !enabled { manualDeltaZ1 = 100 }
+                try await fleet.applyDeltaPolicy(z0Max: z0Max, z1Auto: enabled, z1Fixed: enabled ? 90 : 100, z1Min: enabled ? 85 : 100)
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 await refreshFleet(checkDuo: false, includeDeltaZeta: true)
-                log("Delta Noctua CPU Auto \(enabled ? "ENABLED (75–100%)" : "FIXED @ \(Int(round(manualDeltaZ1)))%")")
+                log(enabled ? "Delta Noctua CPU Auto ENABLED (85–100%)" : "Delta Noctua CPU PINNED at 100% Max Cool (baseline z1=100%)")
             } catch {
                 log("Delta Noctua toggle error: \(error.localizedDescription)")
             }
@@ -2082,11 +2086,13 @@ final class FanSymphonyModel: ObservableObject {
         }
 
         let bestZ0 = z0Rows.min(by: { $0.score < $1.score })?.z0 ?? 10
-        let z1Grid = [80, 85, 90, 95, 100]
+        let z0DeltaDba = (z0Rows.map(\.splDba).max() ?? 0.0) - (z0Rows.map(\.splDba).min() ?? 0.0)
+        let z1Grid = [80, 90, 100]
         var z1Rows: [(z0: Int, z1: Int, score: Double, warbleHz: Double, swingDb: Double, splDba: Double)] = []
+        var z1ProbePts: [(duty: Int, splDba: Double, swingDb: Double, score: Double, zonePeakDba: Double?)] = []
         for (i, z1) in z1Grid.enumerated() {
             if Task.isCancelled { break }
-            busyLabel = "Delta Noctua Hunt \(i + 1)/\(z1Grid.count): z0=\(bestZ0)% z1=\(z1)%"
+            busyLabel = "Delta Noctua Probe \(i + 1)/\(z1Grid.count): z0=\(bestZ0)% z1=\(z1)%"
             do {
                 let tel = try await fleet.setDeltaZonesAndReadTelemetry(z0: bestZ0, z1: z1)
                 if (tel.gpuC ?? 0) >= 84.0 || (tel.cpuC ?? 0) >= 89.0 || (tel.ttC ?? 0) >= 87.0 { break }
@@ -2100,16 +2106,21 @@ final class FanSymphonyModel: ObservableObject {
                 let stepTT = tel.bhRpms.isEmpty ? deltaState.blackholeRpms : tel.bhRpms
                 var hints = buildExtraFanHints(overrideBlackholeRpms: stepTT)
                 for (fn, rpm) in tel.fans.sorted(by: { $0.key < $1.key }) where rpm > 400 {
-                    hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: [7, 9, 5]))
+                    hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: fn == "FANB" ? [9, 7] : [7, 9, 5]))
                 }
                 let snap = await Task.detached(priority: .userInitiated) {
                     engine.analyze(samples: samples, sampleRate: 48_000.0, alphaRpmHint: aRpm, betaRpmHint: bRpm, extraFanHints: hints)
                 }.value
                 let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
+                let fanbBpf = tel.fans["FANB"].map { $0 * 9.0 / 60.0 }
+                let fanbPeakDba: Double? = snap.topPeaks.first(where: { pk in
+                    pk.sourceHint.contains("FANB") || (fanbBpf != nil && abs(pk.freqHz - fanbBpf!) <= 15.0)
+                })?.levelDba
                 z1Rows.append((bestZ0, z1, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, snap.splDba))
+                z1ProbePts.append((duty: z1, splDba: snap.splDba, swingDb: wh.maxWarbleSwing, score: wh.score, zonePeakDba: fanbPeakDba))
                 appendExperimentRecord(ExperimentRecord(
                     phase: "δ Hunt",
-                    hypothesis: "Sweep Delta Noctua z1=\(z1)% @ z0=\(bestZ0)%",
+                    hypothesis: "Probe Delta Noctua z1=\(z1)% @ z0=\(bestZ0)%",
                     target: "Delta",
                     setting: "z0=\(bestZ0)% z1=\(z1)%",
                     beforeScore: baseScoreRef ?? wh.score,
@@ -2126,6 +2137,26 @@ final class FanSymphonyModel: ObservableObject {
             }
         }
 
+        let noctuaAssessment = AcousticEngine.classifyCoolingZoneAcousticImpact(
+            zoneName: "Delta Noctua (z1)",
+            sweepPoints: z1ProbePts,
+            referenceLoudZoneDeltaDba: z0Rows.count >= 2 ? z0DeltaDba : nil
+        )
+        self.deltaNoctuaAssessment = noctuaAssessment
+        appendExperimentRecord(ExperimentRecord(
+            phase: "Zone Autodetect",
+            hypothesis: noctuaAssessment.reason,
+            target: "Delta Noctua",
+            setting: noctuaAssessment.isQuietMaxCool ? "z1=100% MAX COOL" : "z1=\(noctuaAssessment.recommendedTargetDuty)%",
+            beforeScore: baseScoreRef ?? (z1Rows.first?.score ?? 0),
+            afterScore: z1Rows.last?.score ?? 0,
+            deltaDba: noctuaAssessment.deltaDbaAcrossSweep,
+            deltaSwingDb: 0,
+            deltaHfWhine: 0,
+            verdict: noctuaAssessment.isQuietMaxCool ? "MAX_COOL" : "TUNED"
+        ))
+        log("Autodetected: \(noctuaAssessment.reason)")
+
         if !z0Rows.isEmpty && !Task.isCancelled && autoApply {
             let bestZ0Row = z0Rows.min(by: { $0.score < $1.score })
             let minZ0Score = bestZ0Row?.score ?? 0.0
@@ -2134,19 +2165,23 @@ final class FanSymphonyModel: ObservableObject {
                 let excess = max(0.0, (r.score - minZ0Score) * 1.4)
                 z0PenMap["\(r.z0)"] = (min(35.0, excess) * 10.0).rounded() / 10.0
             }
-            var z1PenMap: [String: Double] = ["75": 8.0]
-            let minZ1Score = z1Rows.map { $0.score }.min() ?? 0.0
-            for r in z1Rows {
-                let excess = max(0.0, (r.score - minZ1Score) * 1.2)
-                z1PenMap["\(r.z1)"] = (min(25.0, excess) * 10.0).rounded() / 10.0
+            var z1PenMap: [String: Double] = noctuaAssessment.isQuietMaxCool ? ["100": 0.0] : ["75": 8.0]
+            if !noctuaAssessment.isQuietMaxCool {
+                let minZ1Score = z1Rows.map { $0.score }.min() ?? 0.0
+                for r in z1Rows {
+                    let excess = max(0.0, (r.score - minZ1Score) * 1.2)
+                    z1PenMap["\(r.z1)"] = (min(25.0, excess) * 10.0).rounded() / 10.0
+                }
             }
+            let bestZ1Val = noctuaAssessment.isQuietMaxCool ? 100 : noctuaAssessment.recommendedTargetDuty
             let profileObj: [String: Any] = [
                 "schema": "gpufand-acoustic-profile/v1",
                 "source": "fansymphony-warble-hunter-v2",
                 "mode": "fullSpectrum",
                 "ts": Date().timeIntervalSince1970,
                 "best_z0": bestZ0,
-                "best_z1": z1Rows.min(by: { $0.score < $1.score })?.z1 ?? curZ1,
+                "best_z1": bestZ1Val,
+                "z1_silent_max_cool": noctuaAssessment.isQuietMaxCool,
                 "hf_whine_score": bestZ0Row?.hfWhine ?? 0.0,
                 "spectral_flatness": bestZ0Row?.flatness ?? 0.0,
                 "z0_penalty": z0PenMap,
@@ -2156,14 +2191,18 @@ final class FanSymphonyModel: ObservableObject {
                 do {
                     try await fleet.uploadDeltaAcousticProfile(jsonData: pData)
                     let z0Cap = max(12, min(14, bestZ0 + 1))
-                    try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: true, z1Fixed: 75)
+                    if noctuaAssessment.isQuietMaxCool {
+                        self.manualDeltaZ1 = 100
+                        try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: false, z1Fixed: 100, z1Min: 100)
+                    } else {
+                        try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: true, z1Fixed: bestZ1Val, z1Min: noctuaAssessment.recommendedMinDuty)
+                    }
                     pausedHosts.remove("delta")
-                    let bestZ1Val = z1Rows.min(by: { $0.score < $1.score })?.z1 ?? curZ1
                     self.warbleHunterResults = (z0Rows.map { ($0.z0, $0.z1, $0.score, $0.warbleHz, $0.swingDb, $0.splDba) } + z1Rows)
                         .sorted { $0.score < $1.score }
                     appendExperimentRecord(ExperimentRecord(
                         phase: "δ Winner",
-                        hypothesis: "Saved Delta room profile (cap z0≤\(z0Cap)%)",
+                        hypothesis: "Saved Delta profile (cap z0≤\(z0Cap)%, z1=\(bestZ1Val)%)",
                         target: "Delta",
                         setting: "z0=\(bestZ0)% z1=\(bestZ1Val)%",
                         beforeScore: baseScoreRef ?? minZ0Score,
@@ -2173,7 +2212,7 @@ final class FanSymphonyModel: ObservableObject {
                         deltaHfWhine: (bestZ0Row?.hfWhine ?? (baseHfRef ?? 0.0)) - (baseHfRef ?? (bestZ0Row?.hfWhine ?? 0.0)),
                         verdict: "KEPT"
                     ))
-                    log("Delta Full-Spectrum profile saved (/etc/gpufand/acoustic_profile.json): Case z0=\(bestZ0)% (cap \(z0Cap)%), Noctua z1=\(bestZ1Val)%")
+                    log("Delta profile saved: Case z0=\(bestZ0)% (cap \(z0Cap)%), Noctua z1=\(bestZ1Val)%\(noctuaAssessment.isQuietMaxCool ? " [MAX COOL]" : "")")
                 } catch {
                     log("Failed saving room profile: \(error.localizedDescription)")
                 }
@@ -2697,24 +2736,30 @@ final class FanSymphonyModel: ObservableObject {
             // --- Part 1: Delta Full-Spectrum Keep/Revert Micro-Experiments ---
             if deltaReady && !Task.isCancelled {
                 let curZ0 = max(8, min(14, deltaState.zone0Duty ?? 10))
-                let curZ1 = max(75, min(100, deltaState.zone1Duty ?? 90))
+                let curZ1 = max(75, min(100, deltaState.zone1Duty ?? 100))
+                let holdZ1 = (deltaNoctuaAssessment?.isQuietMaxCool ?? true) ? 100 : curZ1
                 let roomObs = currentStaticBackgroundHz()
                 var z0Trials = [curZ0 - 2, curZ0 - 1, curZ0 + 1, curZ0 + 2].filter { $0 >= 8 && $0 <= 14 && $0 != curZ0 }
-                z0Trials = z0Trials.filter { !exploredExperimentKeys.contains("d:\($0):\(curZ1)") }
+                z0Trials = z0Trials.filter { !exploredExperimentKeys.contains("d:\($0):\(holdZ1)") }
                 if z0Trials.isEmpty {
                     exploredExperimentKeys = exploredExperimentKeys.filter { !$0.hasPrefix("d:") }
                     z0Trials = [curZ0 - 1, curZ0 + 1, curZ0 == 10 ? 12 : 10].filter { $0 >= 8 && $0 <= 14 && $0 != curZ0 }
                 }
-                let altZ1 = curZ1 >= 95 ? 85 : 100
                 var deltaTrials: [(z0: Int, z1: Int, hyp: String)] = z0Trials.prefix(3).map {
-                    ($0, curZ1, "Test Delta Case z0=\($0)% vs BH/Room harmonics")
+                    ($0, holdZ1, "Test Delta Case z0=\($0)% (Noctua \(holdZ1)% held)")
                 }
-                deltaTrials.append((curZ0, altZ1, "Test Delta Noctua z1=\(altZ1)% vs 2x/HF smoothness"))
+                if deltaNoctuaAssessment == nil {
+                    deltaTrials.append((curZ0, 80, "Autodetect Noctua z1=80% acoustic delta vs 100%"))
+                    deltaTrials.append((curZ0, 100, "Autodetect Noctua z1=100% max-cool check"))
+                } else if deltaNoctuaAssessment?.isQuietMaxCool == false {
+                    let altZ1 = curZ1 >= 95 ? 85 : 100
+                    deltaTrials.append((curZ0, altZ1, "Test Delta Noctua z1=\(altZ1)% vs 2x/HF smoothness"))
+                }
 
                 do {
                     pausedHosts.insert("delta")
                     try await fleet.pauseDeltaDaemon()
-                    var dResults: [(z0: Int, z1: Int, score: Double, snap: AcousticSnapshot, hyp: String)] = []
+                    var dResults: [(z0: Int, z1: Int, score: Double, snap: AcousticSnapshot, hyp: String, peakDba: Double?)] = []
                     for (idx, tr) in deltaTrials.enumerated() {
                         if Task.isCancelled { break }
                         exploredExperimentKeys.insert("d:\(tr.z0):\(tr.z1)")
@@ -2736,7 +2781,7 @@ final class FanSymphonyModel: ObservableObject {
                         let stepTT = tel.bhRpms.isEmpty ? deltaState.blackholeRpms : tel.bhRpms
                         var hints = buildExtraFanHints(overrideBlackholeRpms: stepTT)
                         for (fn, rpm) in tel.fans.sorted(by: { $0.key < $1.key }) where rpm > 400 {
-                            hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: [7, 9, 5]))
+                            hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: fn == "FANB" ? [9, 7] : [7, 9, 5]))
                         }
                         let aR = alphaState.cpuRpm
                         let bR = betaState.cpuRpm
@@ -2748,7 +2793,11 @@ final class FanSymphonyModel: ObservableObject {
                         let trialScore = wh.score * 0.75 + ttSc.cost * 0.25
                         let swingDrop = baseSwing - max(snap.beatSwingDb, snap.narrowbandSwingDb)
                         bestOverallSwingDrop = max(bestOverallSwingDrop, swingDrop)
-                        dResults.append((tr.z0, tr.z1, wh.score, snap, tr.hyp))
+                        let fanbBpf = tel.fans["FANB"].map { $0 * 9.0 / 60.0 }
+                        let fanbPeak: Double? = snap.topPeaks.first(where: { pk in
+                            pk.sourceHint.contains("FANB") || (fanbBpf != nil && abs(pk.freqHz - fanbBpf!) <= 15.0)
+                        })?.levelDba
+                        dResults.append((tr.z0, tr.z1, wh.score, snap, tr.hyp, fanbPeak))
                         appendExperimentRecord(ExperimentRecord(
                             phase: "Optimize",
                             hypothesis: tr.hyp,
@@ -2764,32 +2813,69 @@ final class FanSymphonyModel: ObservableObject {
                         log(String(format: "🧪 δ Exp z0=%d%% z1=%d%%: score %.1f→%.1f | Δ%.1f dBA | ΔHF %.0f",
                                    tr.z0, tr.z1, baseFull.score, trialScore, snap.splDba - baseSnap.splDba, snap.hfWhineScore - baseSnap.hfWhineScore))
                     }
-                    let bestD = dResults.min(by: { $0.score < $1.score })
+
+                    if deltaNoctuaAssessment == nil {
+                        let z1Samples = dResults.filter { $0.z0 == curZ0 && ($0.z1 == 80 || $0.z1 == 100) }
+                        if z1Samples.count >= 2 {
+                            let z0OnlyRows = dResults.filter { $0.z1 == holdZ1 }
+                            let z0RefDba: Double? = z0OnlyRows.count >= 2
+                                ? ((z0OnlyRows.map(\.snap.splDba).max() ?? 0) - (z0OnlyRows.map(\.snap.splDba).min() ?? 0))
+                                : nil
+                            let pts = z1Samples.map {
+                                (duty: $0.z1, splDba: $0.snap.splDba, swingDb: max($0.snap.beatSwingDb, $0.snap.narrowbandSwingDb), score: $0.score, zonePeakDba: $0.peakDba)
+                            }
+                            let assessed = AcousticEngine.classifyCoolingZoneAcousticImpact(
+                                zoneName: "Delta Noctua (z1)",
+                                sweepPoints: pts,
+                                referenceLoudZoneDeltaDba: z0RefDba
+                            )
+                            self.deltaNoctuaAssessment = assessed
+                            appendExperimentRecord(ExperimentRecord(
+                                phase: "Zone Autodetect",
+                                hypothesis: assessed.reason,
+                                target: "Delta Noctua",
+                                setting: assessed.isQuietMaxCool ? "z1=100% MAX COOL" : "z1=\(assessed.recommendedTargetDuty)%",
+                                beforeScore: baseFull.score,
+                                afterScore: z1Samples.last?.score ?? baseFull.score,
+                                deltaDba: assessed.deltaDbaAcrossSweep,
+                                deltaSwingDb: 0,
+                                deltaHfWhine: 0,
+                                verdict: assessed.isQuietMaxCool ? "MAX_COOL" : "TUNED"
+                            ))
+                            log("Autodetected: \(assessed.reason)")
+                        }
+                    }
+
+                    let quietZ1Max = deltaNoctuaAssessment?.isQuietMaxCool ?? true
+                    let eligibleD = quietZ1Max ? dResults.filter { $0.z1 == 100 } : dResults
+                    let bestD = (eligibleD.isEmpty ? dResults : eligibleD).min(by: { $0.score < $1.score })
                     let keepDelta = (bestD != nil) && (bestD!.score < baseFull.score - 0.8)
                     if keepDelta, let win = bestD {
                         anyDeltaMoved = true
                         let z0Cap = max(12, min(14, win.z0 + 1))
+                        let winZ1 = quietZ1Max ? 100 : win.z1
                         let profObj: [String: Any] = [
                             "schema": "gpufand-acoustic-profile/v1",
                             "source": "fansymphony-experiment-v2",
                             "ts": Date().timeIntervalSince1970,
                             "best_z0": win.z0,
-                            "best_z1": win.z1,
+                            "best_z1": winZ1,
+                            "z1_silent_max_cool": quietZ1Max,
                             "hf_whine_score": win.snap.hfWhineScore,
                             "spectral_flatness": win.snap.spectralFlatness,
                             "z0_penalty": ["\(win.z0)": 0.0],
-                            "z1_penalty": ["\(win.z1)": 0.0]
+                            "z1_penalty": ["\(winZ1)": 0.0]
                         ]
                         if let pData = try? JSONSerialization.data(withJSONObject: profObj, options: [.prettyPrinted, .sortedKeys]) {
                             try await fleet.uploadDeltaAcousticProfile(jsonData: pData)
                         }
-                        try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: true, z1Fixed: 75)
+                        try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: !quietZ1Max, z1Fixed: winZ1, z1Min: quietZ1Max ? 100 : 85)
                         pausedHosts.remove("delta")
                         appendExperimentRecord(ExperimentRecord(
                             phase: "Delta Winner",
                             hypothesis: "Kept \(win.hyp)",
                             target: "Delta",
-                            setting: "z0=\(win.z0)% z1=\(win.z1)%",
+                            setting: "z0=\(win.z0)% z1=\(winZ1)%",
                             beforeScore: baseFull.score,
                             afterScore: win.score,
                             deltaDba: win.snap.splDba - baseSnap.splDba,
@@ -2797,14 +2883,14 @@ final class FanSymphonyModel: ObservableObject {
                             deltaHfWhine: win.snap.hfWhineScore - baseSnap.hfWhineScore,
                             verdict: "KEPT"
                         ))
-                        log("🧪 KEPT Delta winner z0=\(win.z0)% z1=\(win.z1)% (score \(String(format: "%.1f → %.1f", baseFull.score, win.score)))")
+                        log("🧪 KEPT Delta winner z0=\(win.z0)% z1=\(winZ1)% (score \(String(format: "%.1f → %.1f", baseFull.score, win.score)))")
                     } else {
                         if let bestTried = bestD {
                             appendExperimentRecord(ExperimentRecord(
                                 phase: "Delta Result",
                                 hypothesis: "Kept baseline (trials did not beat baseline)",
                                 target: "Delta",
-                                setting: "z0=\(bestTried.z0)% z1=\(bestTried.z1)%",
+                                setting: "z0=\(bestTried.z0)% z1=\(quietZ1Max ? 100 : bestTried.z1)%",
                                 beforeScore: baseFull.score,
                                 afterScore: bestTried.score,
                                 deltaDba: bestTried.snap.splDba - baseSnap.splDba,
@@ -3309,7 +3395,7 @@ struct ContentView: View {
                     .font(.title2)
                     .foregroundColor(.cyan)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("FanSymphony v2.2.1").font(.headline).bold()
+                    Text("FanSymphony v2.3").font(.headline).bold()
                     Text("Full-Spectrum Major-Chord Hunter & Fleet Coordinator").font(.caption).foregroundColor(.secondary)
                 }
             }
@@ -3622,7 +3708,7 @@ struct ContentView: View {
             out.append((f3 * 7.0 / 60.0, "ΔF3", .orange))
         }
         if let fb = model.deltaState.caseFanRpms["FANB"], fb > 400 {
-            out.append((fb * 7.0 / 60.0, "ΔNoctua", .mint))
+            out.append((fb * 9.0 / 60.0, "ΔNoctua", .mint))
         }
         for (idx, bh) in model.deltaState.blackholeRpms.enumerated() where bh > 400 {
             out.append((bh * 11.0 / 60.0, "BH\(idx)", .purple))
@@ -3967,7 +4053,7 @@ struct ContentView: View {
                         ScrollView {
                             VStack(spacing: 4) {
                                 ForEach(model.experimentLog) { rec in
-                                    let vColor: Color = rec.verdict == "KEPT" ? .green : (rec.verdict == "TRIAL" ? .cyan : (rec.verdict == "UNMOVABLE" ? .orange : (rec.verdict == "THERMAL_SKIP" ? .red : .secondary)))
+                                    let vColor: Color = rec.verdict == "KEPT" ? .green : ((rec.verdict == "MAX_COOL" || rec.verdict == "TUNED") ? .mint : (rec.verdict == "TRIAL" ? .cyan : (rec.verdict == "UNMOVABLE" ? .orange : (rec.verdict == "THERMAL_SKIP" ? .red : .secondary))))
                                     HStack(spacing: 6) {
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(rec.hypothesis).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
@@ -4238,9 +4324,10 @@ struct ContentView: View {
                 .lineLimit(1)
             let capVal = d.z0MaxCap ?? 12
             let z1AutoOn = d.z1AutoEnabled ?? true
+            let z1IsMax = !z1AutoOn && ((d.zone1Duty ?? 100) >= 98 || (model.deltaNoctuaAssessment?.isQuietMaxCool ?? false))
             let profOn = d.acousticProfileLoaded ?? false
             HStack(spacing: 4) {
-                Text("Cap 8–\(capVal)% • Noctua \(d.ttHarmonicZ1.map { "\($0)%" } ?? z1Str)\(z1AutoOn ? "(A)" : "")")
+                Text(z1IsMax ? "Cap 8–\(capVal)% • Noctua 100% Max" : "Cap 8–\(capVal)% • Noctua \(d.ttHarmonicZ1.map { "\($0)%" } ?? z1Str)\(z1AutoOn ? "(A)" : "")")
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundColor(.mint)
                     .lineLimit(1)
@@ -4268,11 +4355,11 @@ struct ContentView: View {
                 .tint(capVal <= 12 ? .secondary : .green)
                 .disabled(model.isBusy)
 
-                Button(z1AutoOn ? "z1 Auto ✓" : "z1 Auto") {
+                Button(z1AutoOn ? "z1 Auto ✓" : "z1 Max 100% ✓") {
                     model.toggleDeltaNoctuaAuto(!z1AutoOn)
                 }
                 .buttonStyle(.bordered).controlSize(.mini)
-                .tint(z1AutoOn ? .mint : .secondary)
+                .tint(.mint)
                 .disabled(model.isBusy)
 
                 Button("Unlock") { model.unlockDuo("delta") }

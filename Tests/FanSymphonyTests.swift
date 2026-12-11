@@ -704,6 +704,34 @@ struct DSPTestRunner {
         check((hotZeta.first?.duties[0] ?? 0) == 100, "Hot 87C Zeta GPU0 must remain pinned at 100%")
         print("Test25 Zeta thermal floor & Major-Chord separation PASSED (top=\(topZeta.duties) [\(topZeta.chordSummary)] harmony=\(String(format: "%.0f", topZeta.harmonyScore))%)")
 
+        // 26. Cooling zone acoustic autodetection (quiet Noctua 100% Max Cool vs loud case fans)
+        let silentNoctuaSweep: [(duty: Int, splDba: Double, swingDb: Double, score: Double, zonePeakDba: Double?)] = [
+            (duty: 80, splDba: -41.5, swingDb: 12.1, score: 118.0, zonePeakDba: -64.0),
+            (duty: 90, splDba: -41.4, swingDb: 12.3, score: 119.5, zonePeakDba: -63.0),
+            (duty: 100, splDba: -41.2, swingDb: 12.5, score: 120.2, zonePeakDba: -61.5),
+        ]
+        let quietRes = AcousticEngine.classifyCoolingZoneAcousticImpact(
+            zoneName: "Delta Noctua (z1)",
+            sweepPoints: silentNoctuaSweep,
+            referenceLoudZoneDeltaDba: 3.4
+        )
+        check(quietRes.isQuietMaxCool && quietRes.recommendedTargetDuty == 100 && quietRes.recommendedMinDuty == 100,
+              "Silent Noctua across 80->100% (Δ0.3 dBA vs loud Δ3.4 dBA) must autodetect MAX_COOL=100%, got \(quietRes)")
+
+        let loudCaseSweep: [(duty: Int, splDba: Double, swingDb: Double, score: Double, zonePeakDba: Double?)] = [
+            (duty: 8, splDba: -42.0, swingDb: 11.0, score: 112.0, zonePeakDba: -54.0),
+            (duty: 12, splDba: -40.2, swingDb: 13.5, score: 124.0, zonePeakDba: -49.0),
+            (duty: 16, splDba: -38.1, swingDb: 16.0, score: 138.0, zonePeakDba: -44.0),
+        ]
+        let loudRes = AcousticEngine.classifyCoolingZoneAcousticImpact(
+            zoneName: "Delta Case (z0)",
+            sweepPoints: loudCaseSweep,
+            referenceLoudZoneDeltaDba: 3.9
+        )
+        check(!loudRes.isQuietMaxCool && loudRes.recommendedTargetDuty == 8,
+              "Loud case fans (+3.9 dBA, peak -44 dBA) must NOT max-cool and should pick quietest 8%, got \(loudRes)")
+        print("Test26 Zone acoustic autodetection PASSED (\(quietRes.reason) | \(loudRes.reason))")
+
         print("ALL FANSYMPHONY TESTS PASSED")
     }
 }

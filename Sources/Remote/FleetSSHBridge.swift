@@ -1034,18 +1034,20 @@ public final class FleetController {
         }
     }
 
-    public func applyDeltaPolicy(z0Max: Int, z1Auto: Bool, z1Fixed: Int? = nil) async throws {
+    public func applyDeltaPolicy(z0Max: Int, z1Auto: Bool, z1Fixed: Int? = nil, z1Min: Int? = nil) async throws {
         let z0mc = max(8, min(24, z0Max))
         let z1AutoStr = z1Auto ? "true" : "false"
-        let z1Base = max(35, min(100, z1Fixed ?? (z1Auto ? 75 : 90)))
+        let z1Base = max(35, min(100, z1Fixed ?? (z1Auto ? 90 : 100)))
+        let z1Floor = max(35, min(100, z1Min ?? (z1Auto ? 90 : z1Base)))
         let script = """
         set -euo pipefail
         trap 'sudo -n chattr +i /etc/gpufand/gpufand.conf >/dev/null 2>&1 || true' EXIT
         sudo -n chattr -i /etc/gpufand/gpufand.conf
-        sudo -n python3 - \(z0mc) \(z1AutoStr) \(z1Base) <<'PY'
+        sudo -n cp -a /etc/gpufand/gpufand.conf /etc/gpufand/gpufand.conf.bak-fansymphony-prev
+        sudo -n python3 - \(z0mc) \(z1AutoStr) \(z1Base) \(z1Floor) <<'PY'
         import pathlib, sys
         p = pathlib.Path("/etc/gpufand/gpufand.conf")
-        z0m, z1a, z1b = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+        z0m, z1a, z1b, z1f = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
         lines = p.read_text().splitlines()
         updates = {
             "baseline_duty": f"0:8, 1:{z1b}",
@@ -1054,7 +1056,7 @@ public final class FleetController {
             "tt_harmonic_z0_max": str(z0m),
             "tt_harmonic_step": "1",
             "tt_harmonic_z1": z1a,
-            "tt_harmonic_z1_min": "75",
+            "tt_harmonic_z1_min": str(z1f),
             "tt_harmonic_z1_max": "100",
         }
         out, seen = [], set()
