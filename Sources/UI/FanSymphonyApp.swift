@@ -806,6 +806,18 @@ final class FanSymphonyModel: ObservableObject {
                 updated.measuredDba = snap.splDba
                 updated.measuredSwingDb = max(snap.beatSwingDb, snap.narrowbandSwingDb)
                 scoredList.append(updated)
+                appendExperimentRecord(ExperimentRecord(
+                    phase: "Zeta Chord",
+                    hypothesis: "\(cand.chordSummary) (\(cand.note))",
+                    target: "Zeta",
+                    setting: cand.duties.map { "\($0)%" }.joined(separator: "/"),
+                    beforeScore: baseFull.score,
+                    afterScore: wh.score,
+                    deltaDba: snap.splDba - baseSnap.splDba,
+                    deltaSwingDb: max(snap.beatSwingDb, snap.narrowbandSwingDb) - baseSwing,
+                    deltaHfWhine: snap.hfWhineScore - baseSnap.hfWhineScore,
+                    verdict: "TRIAL"
+                ))
                 log(String(format: "Zeta %@%% [%@]: score %.1f (base %.1f) | swing %.1fdB | %.1f dBA",
                            dStr, cand.chordSummary, wh.score, baseFull.score,
                            max(snap.beatSwingDb, snap.narrowbandSwingDb), snap.splDba))
@@ -826,35 +838,33 @@ final class FanSymphonyModel: ObservableObject {
                 _ = try? await fleet.applyZetaBlowerDuties(best.duties)
                 await refreshFleet(checkDuo: false, includeDeltaZeta: true)
             }
-            for sc in scoredList {
-                appendExperimentRecord(ExperimentRecord(
-                    phase: "Zeta Chord",
-                    hypothesis: "\(sc.chordSummary) (\(sc.note))",
-                    target: "Zeta",
-                    setting: sc.duties.map { "\($0)%" }.joined(separator: "/"),
-                    beforeScore: baseFull.score,
-                    afterScore: sc.measuredScore ?? baseFull.score,
-                    deltaDba: (sc.measuredDba ?? baseSnap.splDba) - baseSnap.splDba,
-                    deltaSwingDb: (sc.measuredSwingDb ?? baseSwing) - baseSwing,
-                    deltaHfWhine: 0,
-                    verdict: sc.id == best.id ? "KEPT" : "REVERTED"
-                ))
-            }
+            appendExperimentRecord(ExperimentRecord(
+                phase: "Zeta Winner",
+                hypothesis: "Keep \(best.chordSummary) (\(best.note))",
+                target: "Zeta",
+                setting: best.duties.map { "\($0)%" }.joined(separator: "/"),
+                beforeScore: baseFull.score,
+                afterScore: best.measuredScore ?? baseFull.score,
+                deltaDba: (best.measuredDba ?? baseSnap.splDba) - baseSnap.splDba,
+                deltaSwingDb: (best.measuredSwingDb ?? baseSwing) - baseSwing,
+                deltaHfWhine: 0,
+                verdict: "KEPT"
+            ))
             log("🎯 KEPT Zeta winner \(best.duties.map(String.init).joined(separator: "/"))% [\(best.chordSummary)]")
             return best
         } else {
             _ = await fleet.restoreZetaAuto()
             await refreshFleet(checkDuo: false, includeDeltaZeta: true)
-            for sc in scoredList {
+            if let bestTried = sortedMeasured.first {
                 appendExperimentRecord(ExperimentRecord(
-                    phase: "Zeta Chord",
-                    hypothesis: "\(sc.chordSummary) (\(sc.note))",
+                    phase: "Zeta Result",
+                    hypothesis: "Restore Auto (trials did not beat baseline)",
                     target: "Zeta",
-                    setting: sc.duties.map { "\($0)%" }.joined(separator: "/"),
+                    setting: bestTried.duties.map { "\($0)%" }.joined(separator: "/"),
                     beforeScore: baseFull.score,
-                    afterScore: sc.measuredScore ?? baseFull.score,
-                    deltaDba: (sc.measuredDba ?? baseSnap.splDba) - baseSnap.splDba,
-                    deltaSwingDb: (sc.measuredSwingDb ?? baseSwing) - baseSwing,
+                    afterScore: bestTried.measuredScore ?? baseFull.score,
+                    deltaDba: (bestTried.measuredDba ?? baseSnap.splDba) - baseSnap.splDba,
+                    deltaSwingDb: (bestTried.measuredSwingDb ?? baseSwing) - baseSwing,
                     deltaHfWhine: 0,
                     verdict: "REVERTED"
                 ))
@@ -2009,6 +2019,10 @@ final class FanSymphonyModel: ObservableObject {
         let curZ1 = deltaState.zone1Duty ?? 90
         let z0Grid = [8, 9, 10, 11, 12, 13, 14]
         let roomObs = currentStaticBackgroundHz()
+        let baseScoreRef = snapshot.map { AcousticEngine.computeWarbleHunterScore(snapshot: $0, mode: .fullSpectrum).score }
+        let baseDbaRef = snapshot?.splDba
+        let baseSwingRef = snapshot.map { max($0.beatSwingDb, $0.narrowbandSwingDb) }
+        let baseHfRef = snapshot?.hfWhineScore
         var z0Rows: [(z0: Int, z1: Int, score: Double, warbleHz: Double, swingDb: Double, hfWhine: Double, flatness: Double, splDba: Double, fans: [String: Double], bh: [Double])] = []
 
         do {
@@ -2048,6 +2062,18 @@ final class FanSymphonyModel: ObservableObject {
                 let ttSc = AcousticEngine.computeDeltaTTScore(fans: tel.fans, ttRpms: stepTT, z0: z0, z1: curZ1, snapshot: snap, roomObstacleHz: roomObs, majorHarmony: majorHarmonyMode)
                 let combined = wh.score * 0.70 + ttSc.cost * 0.30
                 z0Rows.append((z0, curZ1, combined, wh.maxWarbleHz, wh.maxWarbleSwing, snap.hfWhineScore, snap.spectralFlatness, snap.splDba, tel.fans, stepTT))
+                appendExperimentRecord(ExperimentRecord(
+                    phase: "δ Hunt",
+                    hypothesis: "Sweep Delta Case z0=\(z0)% (\(wh.maxWarbleBand))",
+                    target: "Delta",
+                    setting: "z0=\(z0)% z1=\(curZ1)%",
+                    beforeScore: baseScoreRef ?? combined,
+                    afterScore: combined,
+                    deltaDba: snap.splDba - (baseDbaRef ?? snap.splDba),
+                    deltaSwingDb: wh.maxWarbleSwing - (baseSwingRef ?? wh.maxWarbleSwing),
+                    deltaHfWhine: snap.hfWhineScore - (baseHfRef ?? snap.hfWhineScore),
+                    verdict: "TRIAL"
+                ))
                 log(String(format: "δ Hunt z0=%2d%%: score=%.1f | warble=%.2fHz swing=%.1fdB [%@] | HF=%.0f | Flat=%.0f%% | %.1f dBA",
                            z0, combined, wh.maxWarbleHz, wh.maxWarbleSwing, wh.maxWarbleBand, snap.hfWhineScore, snap.spectralFlatness * 100.0, snap.splDba))
             } catch {
@@ -2081,6 +2107,18 @@ final class FanSymphonyModel: ObservableObject {
                 }.value
                 let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
                 z1Rows.append((bestZ0, z1, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, snap.splDba))
+                appendExperimentRecord(ExperimentRecord(
+                    phase: "δ Hunt",
+                    hypothesis: "Sweep Delta Noctua z1=\(z1)% @ z0=\(bestZ0)%",
+                    target: "Delta",
+                    setting: "z0=\(bestZ0)% z1=\(z1)%",
+                    beforeScore: baseScoreRef ?? wh.score,
+                    afterScore: wh.score,
+                    deltaDba: snap.splDba - (baseDbaRef ?? snap.splDba),
+                    deltaSwingDb: wh.maxWarbleSwing - (baseSwingRef ?? wh.maxWarbleSwing),
+                    deltaHfWhine: snap.hfWhineScore - (baseHfRef ?? snap.hfWhineScore),
+                    verdict: "TRIAL"
+                ))
                 log(String(format: "δ Hunt Noctua z1=%3d%%: score=%.1f | warble=%.2fHz swing=%.1fdB | HF=%.0f | %.1f dBA",
                            z1, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, snap.hfWhineScore, snap.splDba))
             } catch {
@@ -2123,6 +2161,18 @@ final class FanSymphonyModel: ObservableObject {
                     let bestZ1Val = z1Rows.min(by: { $0.score < $1.score })?.z1 ?? curZ1
                     self.warbleHunterResults = (z0Rows.map { ($0.z0, $0.z1, $0.score, $0.warbleHz, $0.swingDb, $0.splDba) } + z1Rows)
                         .sorted { $0.score < $1.score }
+                    appendExperimentRecord(ExperimentRecord(
+                        phase: "δ Winner",
+                        hypothesis: "Saved Delta room profile (cap z0≤\(z0Cap)%)",
+                        target: "Delta",
+                        setting: "z0=\(bestZ0)% z1=\(bestZ1Val)%",
+                        beforeScore: baseScoreRef ?? minZ0Score,
+                        afterScore: bestZ0Row?.score ?? minZ0Score,
+                        deltaDba: (bestZ0Row?.splDba ?? (baseDbaRef ?? 0.0)) - (baseDbaRef ?? (bestZ0Row?.splDba ?? 0.0)),
+                        deltaSwingDb: (bestZ0Row?.swingDb ?? (baseSwingRef ?? 0.0)) - (baseSwingRef ?? (bestZ0Row?.swingDb ?? 0.0)),
+                        deltaHfWhine: (bestZ0Row?.hfWhine ?? (baseHfRef ?? 0.0)) - (baseHfRef ?? (bestZ0Row?.hfWhine ?? 0.0)),
+                        verdict: "KEPT"
+                    ))
                     log("Delta Full-Spectrum profile saved (/etc/gpufand/acoustic_profile.json): Case z0=\(bestZ0)% (cap \(z0Cap)%), Noctua z1=\(bestZ1Val)%")
                 } catch {
                     log("Failed saving room profile: \(error.localizedDescription)")
@@ -2199,6 +2249,10 @@ final class FanSymphonyModel: ObservableObject {
         let aFp = alphaFingerprint ?? defaultAlphaFingerprint()
         let bFp = betaFingerprint ?? defaultBetaFingerprint()
         let bgHz = currentStaticBackgroundHz()
+        let baseScoreRef = snapshot.map { AcousticEngine.computeWarbleHunterScore(snapshot: $0, mode: .fullSpectrum).score }
+        let baseDbaRef = snapshot?.splDba
+        let baseSwingRef = snapshot.map { max($0.beatSwingDb, $0.narrowbandSwingDb) }
+        let baseHfRef = snapshot?.hfWhineScore
 
         let aTctl = alphaState.tctl ?? 82.0
         let bTctl = betaState.tctl ?? 80.0
@@ -2333,6 +2387,18 @@ final class FanSymphonyModel: ObservableObject {
                 hfWhine: snap.hfWhineScore, flatness: snap.spectralFlatness,
                 splDba: snap.splDba, alphaRpm: rpmA, betaRpm: rpmB
             ))
+            appendExperimentRecord(ExperimentRecord(
+                phase: "α+β Hunt",
+                hypothesis: "Test α=\(tr.pa)% β=\(tr.pb)%\(tag) (\(wh.maxWarbleBand))",
+                target: "α+β",
+                setting: "α=\(tr.pa)% β=\(tr.pb)%",
+                beforeScore: baseScoreRef ?? combined,
+                afterScore: combined,
+                deltaDba: snap.splDba - (baseDbaRef ?? snap.splDba),
+                deltaSwingDb: wh.maxWarbleSwing - (baseSwingRef ?? wh.maxWarbleSwing),
+                deltaHfWhine: snap.hfWhineScore - (baseHfRef ?? snap.hfWhineScore),
+                verdict: "TRIAL"
+            ))
             log(String(format: "α+β Hunt %d/%d (%d%%/%d%%%@): score=%.1f | warble=%.2fHz %.1fdB [%@] | HF=%.0f | Flat=%.0f%%",
                        idx + 1, trialPlan.count, tr.pa, tr.pb, tag, combined, wh.maxWarbleHz, wh.maxWarbleSwing, wh.maxWarbleBand, snap.hfWhineScore, snap.spectralFlatness * 100.0))
         }
@@ -2420,6 +2486,18 @@ final class FanSymphonyModel: ObservableObject {
                         pausedHosts.remove("beta")
                     }
                     log("Applied α+β HF Hunt curves + CaseSpread(0,3,6,9) + v3 broadband daemon (α=\(curves.alphaCurve) | β=\(curves.betaCurve))")
+                    appendExperimentRecord(ExperimentRecord(
+                        phase: "α+β Winner",
+                        hypothesis: "Applied α=\(win.pa)% β=\(win.pb)% + CaseSpread",
+                        target: "α+β",
+                        setting: "α=\(win.pa)% β=\(win.pb)%",
+                        beforeScore: baseScoreRef ?? win.score,
+                        afterScore: win.score,
+                        deltaDba: win.splDba - (baseDbaRef ?? win.splDba),
+                        deltaSwingDb: win.swingDb - (baseSwingRef ?? win.swingDb),
+                        deltaHfWhine: win.hfWhine - (baseHfRef ?? win.hfWhine),
+                        verdict: "KEPT"
+                    ))
                 } catch {
                     log("α+β Hunt apply error: \(error.localizedDescription)")
                 }
@@ -2671,26 +2749,23 @@ final class FanSymphonyModel: ObservableObject {
                         let swingDrop = baseSwing - max(snap.beatSwingDb, snap.narrowbandSwingDb)
                         bestOverallSwingDrop = max(bestOverallSwingDrop, swingDrop)
                         dResults.append((tr.z0, tr.z1, wh.score, snap, tr.hyp))
+                        appendExperimentRecord(ExperimentRecord(
+                            phase: "Optimize",
+                            hypothesis: tr.hyp,
+                            target: "Delta",
+                            setting: "z0=\(tr.z0)% z1=\(tr.z1)%",
+                            beforeScore: baseFull.score,
+                            afterScore: wh.score,
+                            deltaDba: snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(snap.beatSwingDb, snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: "TRIAL"
+                        ))
                         log(String(format: "🧪 δ Exp z0=%d%% z1=%d%%: score %.1f→%.1f | Δ%.1f dBA | ΔHF %.0f",
                                    tr.z0, tr.z1, baseFull.score, trialScore, snap.splDba - baseSnap.splDba, snap.hfWhineScore - baseSnap.hfWhineScore))
                     }
                     let bestD = dResults.min(by: { $0.score < $1.score })
                     let keepDelta = (bestD != nil) && (bestD!.score < baseFull.score - 0.8)
-                    for r in dResults {
-                        let isWin = keepDelta && r.z0 == bestD?.z0 && r.z1 == bestD?.z1
-                        appendExperimentRecord(ExperimentRecord(
-                            phase: "Optimize",
-                            hypothesis: r.hyp,
-                            target: "Delta",
-                            setting: "z0=\(r.z0)% z1=\(r.z1)%",
-                            beforeScore: baseFull.score,
-                            afterScore: r.score,
-                            deltaDba: r.snap.splDba - baseSnap.splDba,
-                            deltaSwingDb: max(r.snap.beatSwingDb, r.snap.narrowbandSwingDb) - baseSwing,
-                            deltaHfWhine: r.snap.hfWhineScore - baseSnap.hfWhineScore,
-                            verdict: isWin ? "KEPT" : "REVERTED"
-                        ))
-                    }
                     if keepDelta, let win = bestD {
                         anyDeltaMoved = true
                         let z0Cap = max(12, min(14, win.z0 + 1))
@@ -2710,8 +2785,34 @@ final class FanSymphonyModel: ObservableObject {
                         }
                         try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: true, z1Fixed: 75)
                         pausedHosts.remove("delta")
+                        appendExperimentRecord(ExperimentRecord(
+                            phase: "Delta Winner",
+                            hypothesis: "Kept \(win.hyp)",
+                            target: "Delta",
+                            setting: "z0=\(win.z0)% z1=\(win.z1)%",
+                            beforeScore: baseFull.score,
+                            afterScore: win.score,
+                            deltaDba: win.snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(win.snap.beatSwingDb, win.snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: win.snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: "KEPT"
+                        ))
                         log("🧪 KEPT Delta winner z0=\(win.z0)% z1=\(win.z1)% (score \(String(format: "%.1f → %.1f", baseFull.score, win.score)))")
                     } else {
+                        if let bestTried = bestD {
+                            appendExperimentRecord(ExperimentRecord(
+                                phase: "Delta Result",
+                                hypothesis: "Kept baseline (trials did not beat baseline)",
+                                target: "Delta",
+                                setting: "z0=\(bestTried.z0)% z1=\(bestTried.z1)%",
+                                beforeScore: baseFull.score,
+                                afterScore: bestTried.score,
+                                deltaDba: bestTried.snap.splDba - baseSnap.splDba,
+                                deltaSwingDb: max(bestTried.snap.beatSwingDb, bestTried.snap.narrowbandSwingDb) - baseSwing,
+                                deltaHfWhine: bestTried.snap.hfWhineScore - baseSnap.hfWhineScore,
+                                verdict: "REVERTED"
+                            ))
+                        }
                         await restorePausedHosts()
                     }
                 } catch {
@@ -2812,24 +2913,48 @@ final class FanSymphonyModel: ObservableObject {
                         let swingDrop = baseSwing - max(snap.beatSwingDb, snap.narrowbandSwingDb)
                         bestOverallSwingDrop = max(bestOverallSwingDrop, swingDrop)
                         abResults.append(AbTrialRes(pa: tr.pa, pb: tr.pb, spread: tr.spread, score: wh.score, snap: snap, rpmA: rA, rpmB: rB, hyp: tr.hyp))
+                        appendExperimentRecord(ExperimentRecord(
+                            phase: "Optimize",
+                            hypothesis: tr.hyp,
+                            target: "α+β",
+                            setting: "α=\(tr.pa)% β=\(tr.pb)%\(tr.spread ? " Spread" : "")",
+                            beforeScore: baseAbWh.score,
+                            afterScore: wh.score,
+                            deltaDba: snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(snap.beatSwingDb, snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: "TRIAL"
+                        ))
                         log(String(format: "🧪 α+β Exp α=%d%% β=%d%%: score %.1f→%.1f | Δ%.1f dBA | ΔHF %.0f",
                                    tr.pa, tr.pb, baseAbWh.score, wh.score, snap.splDba - baseSnap.splDba, snap.hfWhineScore - baseSnap.hfWhineScore))
                     }
                     let bestAb = abResults.min(by: { $0.score < $1.score })
                     let keepAb = (bestAb != nil) && (bestAb!.score < baseAbWh.score - 1.0)
-                    for r in abResults {
-                        let isWin = keepAb && r.pa == bestAb?.pa && r.pb == bestAb?.pb
+                    if keepAb, let win = bestAb {
                         appendExperimentRecord(ExperimentRecord(
-                            phase: "Optimize",
-                            hypothesis: r.hyp,
+                            phase: "α+β Winner",
+                            hypothesis: "Kept \(win.hyp)",
                             target: "α+β",
-                            setting: "α=\(r.pa)% β=\(r.pb)%\(r.spread ? " Spread" : "")",
+                            setting: "α=\(win.pa)% β=\(win.pb)%\(win.spread ? " Spread" : "")",
                             beforeScore: baseAbWh.score,
-                            afterScore: r.score,
-                            deltaDba: r.snap.splDba - baseSnap.splDba,
-                            deltaSwingDb: max(r.snap.beatSwingDb, r.snap.narrowbandSwingDb) - baseSwing,
-                            deltaHfWhine: r.snap.hfWhineScore - baseSnap.hfWhineScore,
-                            verdict: isWin ? "KEPT" : "REVERTED"
+                            afterScore: win.score,
+                            deltaDba: win.snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(win.snap.beatSwingDb, win.snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: win.snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: "KEPT"
+                        ))
+                    } else if let bestTried = bestAb {
+                        appendExperimentRecord(ExperimentRecord(
+                            phase: "α+β Result",
+                            hypothesis: "Kept baseline (trials did not beat baseline)",
+                            target: "α+β",
+                            setting: "α=\(bestTried.pa)% β=\(bestTried.pb)%",
+                            beforeScore: baseAbWh.score,
+                            afterScore: bestTried.score,
+                            deltaDba: bestTried.snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(bestTried.snap.beatSwingDb, bestTried.snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: bestTried.snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: "REVERTED"
                         ))
                     }
                     if keepAb, let win = bestAb {
@@ -2914,32 +3039,55 @@ final class FanSymphonyModel: ObservableObject {
                         let swingDrop = baseSwing - max(snap.beatSwingDb, snap.narrowbandSwingDb)
                         bestOverallSwingDrop = max(bestOverallSwingDrop, swingDrop)
                         zResults.append(ZTrialRes(cand: zc, score: wh.score, snap: snap))
+                        appendExperimentRecord(ExperimentRecord(
+                            phase: "Zeta Chord",
+                            hypothesis: "\(zc.chordSummary) (\(zc.note))",
+                            target: "Zeta",
+                            setting: zc.duties.map { "\($0)%" }.joined(separator: "/"),
+                            beforeScore: baseFull.score,
+                            afterScore: wh.score,
+                            deltaDba: snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(snap.beatSwingDb, snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: "TRIAL"
+                        ))
                     } catch {
                         log("🧪 Zeta trial \(dStr)% error: \(error.localizedDescription)")
                     }
                 }
                 let bestZ = zResults.min(by: { $0.score < $1.score })
                 let keepZ = (bestZ != nil) && (bestZ!.score < baseFull.score - 0.8)
-                for zr in zResults {
-                    let isWin = keepZ && zr.cand.id == bestZ?.cand.id
-                    appendExperimentRecord(ExperimentRecord(
-                        phase: "Zeta Chord",
-                        hypothesis: "\(zr.cand.chordSummary) (\(zr.cand.note))",
-                        target: "Zeta",
-                        setting: zr.cand.duties.map { "\($0)%" }.joined(separator: "/"),
-                        beforeScore: baseFull.score,
-                        afterScore: zr.score,
-                        deltaDba: zr.snap.splDba - baseSnap.splDba,
-                        deltaSwingDb: max(zr.snap.beatSwingDb, zr.snap.narrowbandSwingDb) - baseSwing,
-                        deltaHfWhine: zr.snap.hfWhineScore - baseSnap.hfWhineScore,
-                        verdict: isWin ? "KEPT" : "REVERTED"
-                    ))
-                }
                 if keepZ, let winZ = bestZ {
                     _ = try? await fleet.applyZetaBlowerDuties(winZ.cand.duties)
+                    appendExperimentRecord(ExperimentRecord(
+                        phase: "Zeta Winner",
+                        hypothesis: "Kept \(winZ.cand.chordSummary) (\(winZ.cand.note))",
+                        target: "Zeta",
+                        setting: winZ.cand.duties.map { "\($0)%" }.joined(separator: "/"),
+                        beforeScore: baseFull.score,
+                        afterScore: winZ.score,
+                        deltaDba: winZ.snap.splDba - baseSnap.splDba,
+                        deltaSwingDb: max(winZ.snap.beatSwingDb, winZ.snap.narrowbandSwingDb) - baseSwing,
+                        deltaHfWhine: winZ.snap.hfWhineScore - baseSnap.hfWhineScore,
+                        verdict: "KEPT"
+                    ))
                     log("🧪 KEPT Zeta chord \(winZ.cand.duties.map(String.init).joined(separator: "/"))% (score \(String(format: "%.1f → %.1f", baseFull.score, winZ.score)))")
                 } else if !zResults.isEmpty {
                     _ = await fleet.restoreZetaAuto()
+                    if let bestTried = bestZ {
+                        appendExperimentRecord(ExperimentRecord(
+                            phase: "Zeta Result",
+                            hypothesis: "Restored Auto (trials did not beat baseline)",
+                            target: "Zeta",
+                            setting: bestTried.cand.duties.map { "\($0)%" }.joined(separator: "/"),
+                            beforeScore: baseFull.score,
+                            afterScore: bestTried.score,
+                            deltaDba: bestTried.snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(bestTried.snap.beatSwingDb, bestTried.snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: bestTried.snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: "REVERTED"
+                        ))
+                    }
                 }
             }
 
@@ -3123,7 +3271,7 @@ struct FanSymphonyApp: App {
     var body: some Scene {
         WindowGroup("FanSymphony — Harmonic Server Fan Tuner") {
             ContentView(model: model)
-                .frame(minWidth: 1220, minHeight: 840)
+                .frame(minWidth: 1220, minHeight: 820)
                 .preferredColorScheme(.dark)
                 .onAppear {
                     appDelegate.model = model
@@ -3161,7 +3309,7 @@ struct ContentView: View {
                     .font(.title2)
                     .foregroundColor(.cyan)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("FanSymphony v2.2").font(.headline).bold()
+                    Text("FanSymphony v2.2.1").font(.headline).bold()
                     Text("Full-Spectrum Major-Chord Hunter & Fleet Coordinator").font(.caption).foregroundColor(.secondary)
                 }
             }
@@ -3450,7 +3598,7 @@ struct ContentView: View {
                 .background(Color(white: 0.11))
                 .cornerRadius(10)
             }
-            .frame(height: 255)
+            .frame(height: 218)
         }
     }
 
@@ -3735,12 +3883,12 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     Picker("Mode", selection: $model.rightTabMode) {
                         Text("α+β").tag(0)
-                        Text("Delta").tag(1)
-                        Text("Zeta").tag(2)
-                        Text("🧪 Exp (\(model.experimentLog.count))").tag(3)
+                        Text("δ").tag(1)
+                        Text("ζ").tag(2)
+                        Text("🧪 \(model.experimentLog.count)").tag(3)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 280)
+                    .frame(width: 215)
                     .onChange(of: model.rightTabMode) { _, newMode in
                         if newMode == 0 { model.chordTabIsDeltaTT = false }
                         else if newMode == 1 { model.chordTabIsDeltaTT = true }
@@ -3787,7 +3935,26 @@ struct ContentView: View {
                     }
                 }
                 if model.rightTabMode == 3 {
-                    if model.experimentLog.isEmpty {
+                    if model.isBusy && !model.busyLabel.isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(model.busyLabel)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.purple)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("LIVE")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                .background(Color.purple.opacity(0.22))
+                                .foregroundColor(.purple)
+                                .cornerRadius(4)
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 4)
+                        .background(Color.purple.opacity(0.10))
+                        .cornerRadius(6)
+                    }
+                    if model.experimentLog.isEmpty && !model.isBusy {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("No active experiments yet.")
                                 .font(.caption).bold()
@@ -3796,11 +3963,11 @@ struct ContentView: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .padding(8)
-                    } else {
+                    } else if !model.experimentLog.isEmpty {
                         ScrollView {
                             VStack(spacing: 4) {
                                 ForEach(model.experimentLog) { rec in
-                                    let vColor: Color = rec.verdict == "KEPT" ? .green : (rec.verdict == "UNMOVABLE" ? .orange : (rec.verdict == "THERMAL_SKIP" ? .red : .secondary))
+                                    let vColor: Color = rec.verdict == "KEPT" ? .green : (rec.verdict == "TRIAL" ? .cyan : (rec.verdict == "UNMOVABLE" ? .orange : (rec.verdict == "THERMAL_SKIP" ? .red : .secondary)))
                                     HStack(spacing: 6) {
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(rec.hypothesis).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
