@@ -364,7 +364,7 @@ public final class FleetController {
             : ""
         let refLine = cfg.refHost.isEmpty
             ? "true"
-            : "ssh -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=3 \(cfg.refHost) 'python3 -c \"import ctypes; nv=ctypes.CDLL(\\\"libnvidia-ml.so.1\\\"); nv.nvmlInit_v2(); c=ctypes.c_uint(); nv.nvmlDeviceGetCount_v2(ctypes.byref(c)); F=type(\\\"F\\\",(ctypes.Structure,),{\\\"_fields_\\\":[(\\\"v\\\",ctypes.c_uint),(\\\"f\\\",ctypes.c_uint),(\\\"s\\\",ctypes.c_uint)]}); [((lambda k: (nv.nvmlDeviceGetHandleByIndex_v2(k,ctypes.byref(h:=ctypes.c_void_p())), nv.nvmlDeviceGetTemperature(h,0,ctypes.byref(t:=ctypes.c_uint())), nv.nvmlDeviceGetFanSpeed(h,ctypes.byref(p:=ctypes.c_uint())), rc:=nv.nvmlDeviceGetFanSpeedRPM(h,ctypes.byref(i:=F((1<<24)|ctypes.sizeof(F),0,0))), print(f\\\"GPU={t.value}:{p.value}:{i.s if rc==0 else 0}\\\")))(k)) for k in range(c.value)]; nv.nvmlShutdown()\" 2>/dev/null || nvidia-smi --query-gpu=temperature.gpu,fan.speed --format=csv,noheader 2>/dev/null | sed \"s/ %//g; s/, */:/; s/^/GPU=/\"; cs=$(journalctl -u chassis-casefan -n 1 --no-pager 2>/dev/null | sed -n \"s/.*status: \\(.*\\) CPU .*/\\1/p\"); [ -n \"$cs\" ] && echo \"CASE=$cs\"' </dev/null 2>/dev/null || true"
+            : "ssh -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=3 \(cfg.refHost) 'python3 -c \"import ctypes; nv=ctypes.CDLL(\\\"libnvidia-ml.so.1\\\"); nv.nvmlInit_v2(); c=ctypes.c_uint(); nv.nvmlDeviceGetCount_v2(ctypes.byref(c)); F=type(\\\"F\\\",(ctypes.Structure,),{\\\"_fields_\\\":[(\\\"v\\\",ctypes.c_uint),(\\\"f\\\",ctypes.c_uint),(\\\"s\\\",ctypes.c_uint)]}); [((lambda k: (nv.nvmlDeviceGetHandleByIndex_v2(k,ctypes.byref(h:=ctypes.c_void_p())), nv.nvmlDeviceGetTemperature(h,0,ctypes.byref(t:=ctypes.c_uint())), nv.nvmlDeviceGetFanSpeed(h,ctypes.byref(p:=ctypes.c_uint())), rc:=nv.nvmlDeviceGetFanSpeedRPM(h,ctypes.byref(i:=F((1<<24)|ctypes.sizeof(F),0,0))), print(f\\\"GPU={t.value}:{p.value}:{i.s if rc==0 else 0}\\\")))(k)) for k in range(c.value)]; nv.nvmlShutdown()\" 2>/dev/null || nvidia-smi --query-gpu=temperature.gpu,fan.speed --format=csv,noheader 2>/dev/null | sed \"s/ %//g; s/, */:/; s/^/GPU=/\"; cs=$(journalctl -u zeta-casefan -n 6 --no-pager 2>/dev/null | grep -oE \"duty [0-9]+% -> [0-9]+%.*\" | tail -n 1); [ -n \"$cs\" ] && echo \"CASE=$cs\"' </dev/null 2>/dev/null || true"
         let dzCmd = includeDeltaZeta
             ? #"""
 
@@ -745,6 +745,66 @@ public final class FleetController {
         return (d["tctl"] as? Double, d["sys3"] as? Double, d["psu0"] as? Double, d["psu1"] as? Double)
     }
 
+    public func setHostFanDuties(_ host: String, cpuDuty: Int, caseDuties: [Int: Int]? = nil) async throws -> (tctl: Double?, sysFan3: Double?, psu0: Double?, psu1: Double?) {
+        let clampedCpu = max(35, min(100, cpuDuty))
+        let hexCpu = String(format: "0x%02x", clampedCpu)
+        var caseCmds: [String] = []
+        if let cMap = caseDuties {
+            for pwmId in [0, 1, 2, 4] {
+                if let cd = cMap[pwmId] {
+                    let cClamp = max(40, min(100, cd))
+                    let cHex = String(format: "0x%02x", cClamp)
+                    caseCmds.append("sudo -n ipmitool raw 0x2e 0x05 0xfd 0x19 0x00 \(pwmId) \(cHex) >/dev/null")
+                }
+            }
+        }
+        let caseBlock = caseCmds.joined(separator: "\n")
+        let script = """
+        set -e
+        sudo -n ipmitool raw 0x2e 0x05 0xfd 0x19 0x00 3 \(hexCpu) >/dev/null
+        \(caseBlock)
+        [ -s /tmp/fansymphony-sdr.cache ] || sudo -n ipmitool sdr dump /tmp/fansymphony-sdr.cache >/dev/null 2>&1 || true
+        python3 - <<'PY'
+        import json, pathlib, subprocess
+        tctl = None
+        for h in pathlib.Path("/sys/class/hwmon").glob("hwmon*"):
+            try:
+                if (h / "name").read_text().strip() == "k10temp":
+                    for ti in sorted(h.glob("temp*_input")):
+                        lbl = ti.with_name(ti.name.replace("_input", "_label"))
+                        if lbl.exists() and lbl.read_text().strip() == "Tctl":
+                            tctl = int(ti.read_text()) / 1000.0
+                            break
+            except Exception:
+                pass
+        cmd = ["sudo", "-n", "ipmitool"]
+        if pathlib.Path("/tmp/fansymphony-sdr.cache").exists():
+            cmd += ["-S", "/tmp/fansymphony-sdr.cache"]
+        cmd += ["sdr", "get", "SYS_FAN_3", "PSU0_FAN", "PSU1_FAN"]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=15).stdout
+        rpms = {}
+        cur = None
+        for line in out.splitlines():
+            if "Sensor ID" in line:
+                cur = line.split(":", 1)[1].split("(")[0].strip()
+            elif "Sensor Reading" in line and cur:
+                try:
+                    rpms[cur] = float(line.split(":", 1)[1].split()[0])
+                except Exception:
+                    pass
+        print(json.dumps({"tctl": tctl, "sys3": rpms.get("SYS_FAN_3"), "psu0": rpms.get("PSU0_FAN"), "psu1": rpms.get("PSU1_FAN")}))
+        PY
+        """
+        let res = try await runOnHost(host, script: script, timeoutSec: 25.0)
+        guard res.code == 0,
+              let line = res.stdout.split(separator: "\n").last,
+              let data = String(line).data(using: .utf8),
+              let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (nil, nil, nil, nil)
+        }
+        return (d["tctl"] as? Double, d["sys3"] as? Double, d["psu0"] as? Double, d["psu1"] as? Double)
+    }
+
     public func readTctlAndFans(_ host: String) async -> (tctl: Double?, sys3: Double?, psu0: Double?, psu1: Double?) {
         let script = """
         [ -s /tmp/fansymphony-sdr.cache ] || sudo -n ipmitool sdr dump /tmp/fansymphony-sdr.cache >/dev/null 2>&1 || true
@@ -870,15 +930,56 @@ public final class FleetController {
     public func applyDeltaBaseline(z0: Int, z1: Int, pinManual: Bool = false) async throws {
         let z0c = max(8, min(65, z0))
         let z1c = max(35, min(100, z1))
-        let pinArg = pinManual ? " --pin" : ""
         let baseCmd = FleetRuntimeConfig.shared.chassisApplyCmd
-        guard !baseCmd.isEmpty else {
-            throw NSError(domain: "FanSymphony.Chassis", code: 412, userInfo: [NSLocalizedDescriptionKey: "Set FANSYMPHONY_CHASSIS_APPLY_CMD or use Devices & Calibrate to apply chassis baselines."])
+        if !baseCmd.isEmpty {
+            let pinArg = pinManual ? " --pin" : ""
+            let cmd = "\(baseCmd) --mode delta-apply --z0 \(z0c) --z1 \(z1c)\(pinArg)"
+            let res = try await ssh.run(cmd, timeoutSec: 45.0)
+            if res.code != 0 {
+                throw NSError(domain: "FanSymphony.Chassis", code: Int(res.code), userInfo: [NSLocalizedDescriptionKey: "Chassis apply failed: \(res.stderr) \(res.stdout)"])
+            }
+            return
         }
-        let cmd = "\(baseCmd) --mode delta-apply --z0 \(z0c) --z1 \(z1c)\(pinArg)"
-        let res = try await ssh.run(cmd, timeoutSec: 45.0)
+        let harmonicVal = pinManual ? "false" : "true"
+        let z0MaxVal = max(z0c, 12)
+        let script = """
+        set -euo pipefail
+        trap 'sudo -n chattr +i /etc/gpufand/gpufand.conf >/dev/null 2>&1 || true' EXIT
+        [ -e /etc/gpufand/gpufand.conf.bak-fansymphony ] || sudo -n cp /etc/gpufand/gpufand.conf /etc/gpufand/gpufand.conf.bak-fansymphony
+        sudo -n chattr -i /etc/gpufand/gpufand.conf
+        sudo -n python3 - \(z0c) \(z1c) \(harmonicVal) \(z0MaxVal) <<'PY'
+        import pathlib, sys
+        p = pathlib.Path("/etc/gpufand/gpufand.conf")
+        z0, z1, harm, z0m = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+        lines = p.read_text().splitlines()
+        updates = {
+            "baseline_duty": f"0:{z0}, 1:{z1}",
+            "tt_harmonic": harm,
+            "tt_harmonic_z0_min": "8",
+            "tt_harmonic_z0_max": str(z0m),
+            "tt_harmonic_z1": "true" if harm == "true" else "false",
+        }
+        out, seen = [], set()
+        for line in lines:
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k = s.split("=", 1)[0].strip()
+                if k in updates:
+                    out.append(f"{k} = {updates[k]}")
+                    seen.add(k)
+                    continue
+            out.append(line)
+        for k, v in updates.items():
+            if k not in seen:
+                out.append(f"{k} = {v}")
+        p.write_text("\\n".join(out) + "\\n")
+        PY
+        sudo -n chattr +i /etc/gpufand/gpufand.conf
+        sudo -n systemctl restart gpufand
+        """
+        let res = try await runOnHost("delta", script: script, timeoutSec: 35.0)
         if res.code != 0 {
-            throw NSError(domain: "FanSymphony.Chassis", code: Int(res.code), userInfo: [NSLocalizedDescriptionKey: "Chassis apply failed: \(res.stderr) \(res.stdout)"])
+            throw NSError(domain: "FanSymphony.Chassis", code: Int(res.code), userInfo: [NSLocalizedDescriptionKey: "Chassis baseline apply failed: \(res.stderr)"])
         }
     }
 
@@ -932,7 +1033,7 @@ public final class FleetController {
     public func uploadDeltaAcousticProfile(jsonData: Data) async throws {
         let chHost = FleetRuntimeConfig.shared.chassisHost
         let cmd = """
-        ssh -o BatchMode=yes -o ConnectTimeout=6 \(chHost) 'cat > /etc/gpufand/acoustic_profile.json.tmp && mv -f /etc/gpufand/acoustic_profile.json.tmp /etc/gpufand/acoustic_profile.json'
+        ssh -o BatchMode=yes -o ConnectTimeout=6 \(chHost) 'sudo -n tee /etc/gpufand/acoustic_profile.json.tmp >/dev/null && sudo -n mv -f /etc/gpufand/acoustic_profile.json.tmp /etc/gpufand/acoustic_profile.json'
         """
         let res = try await ssh.run(cmd, stdinData: jsonData, timeoutSec: 20.0)
         if res.code != 0 {
@@ -948,6 +1049,7 @@ public final class FleetController {
         avoidRpmBands: String? = nil,
         caseCurve: String? = nil,
         emergencyC: Int? = nil,
+        caseSpreadOffsets: String? = nil,
         syncDaemon: Bool = true
     ) async throws {
         let rpmStr: String
@@ -961,6 +1063,7 @@ public final class FleetController {
         let avoidVal = avoidRpmBands ?? ""
         let caseVal = caseCurve ?? ""
         let emergVal = emergencyC.map { "\($0)" } ?? ""
+        let spreadVal = caseSpreadOffsets ?? ""
         let syncFlag = syncDaemon ? "1" : "0"
         let cfg = FleetRuntimeConfig.shared
         let confPath = "\(cfg.fanConfDir)/cpu-fan-curve.conf"
@@ -979,11 +1082,11 @@ public final class FleetController {
         fi
         CONF_PATH="\(confPath)"
         [ -e "${CONF_PATH}.bak-fansymphony" ] || sudo -n cp "$CONF_PATH" "${CONF_PATH}.bak-fansymphony"
-        sudo -n python3 - "$CONF_PATH" '\(rpmStr)' '\(ratiosVal)' '\(curveVal)' '\(avoidVal)' '\(caseVal)' '\(emergVal)' <<'PY'
+        sudo -n python3 - "$CONF_PATH" '\(rpmStr)' '\(ratiosVal)' '\(curveVal)' '\(avoidVal)' '\(caseVal)' '\(emergVal)' '\(spreadVal)' <<'PY'
         import sys
         from pathlib import Path
         conf = Path(sys.argv[1])
-        rpm_str, ratios_val, curve_val, avoid_val, case_val, emerg_val = sys.argv[2:8]
+        rpm_str, ratios_val, curve_val, avoid_val, case_val, emerg_val, spread_val = sys.argv[2:9]
         updates = {
             "CPU_FOLLOWER_MAX_OVERSHOOT_PCT": "18",
             "CPU_LEADER_SEPARATION_PCT": "6",
@@ -1000,6 +1103,8 @@ public final class FleetController {
             updates["CASE_CURVE"] = f'"{case_val}"'
         if emerg_val:
             updates["CPU_EMERGENCY_C"] = emerg_val
+        if spread_val:
+            updates["CASE_SPREAD_OFFSETS"] = f'"{spread_val}"'
         lines = conf.read_text().splitlines()
         out = []
         seen = set()

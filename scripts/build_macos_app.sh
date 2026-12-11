@@ -91,6 +91,9 @@ swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 \
   -o "$APP_BUNDLE/Contents/MacOS/FanSymphony"
 
 cp "$ROOT/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [ -n "${FANSYMPHONY_BUNDLE_ID:-}" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $FANSYMPHONY_BUNDLE_ID" "$APP_BUNDLE/Contents/Info.plist"
+fi
 plutil -lint "$APP_BUNDLE/Contents/Info.plist"
 
 echo "=== 3. Signing & Verifying App Bundle ==="

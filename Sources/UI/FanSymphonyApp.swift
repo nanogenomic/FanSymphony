@@ -3,6 +3,49 @@ import Combine
 import Foundation
 import SwiftUI
 
+public struct ExperimentRecord: Identifiable, Codable, Hashable {
+    public let id: UUID
+    public let timestamp: Date
+    public let phase: String
+    public let hypothesis: String
+    public let target: String
+    public let setting: String
+    public let beforeScore: Double
+    public let afterScore: Double
+    public let deltaDba: Double
+    public let deltaSwingDb: Double
+    public let deltaHfWhine: Double
+    public let verdict: String
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        phase: String,
+        hypothesis: String,
+        target: String,
+        setting: String,
+        beforeScore: Double,
+        afterScore: Double,
+        deltaDba: Double,
+        deltaSwingDb: Double,
+        deltaHfWhine: Double,
+        verdict: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.phase = phase
+        self.hypothesis = hypothesis
+        self.target = target
+        self.setting = setting
+        self.beforeScore = beforeScore
+        self.afterScore = afterScore
+        self.deltaDba = deltaDba
+        self.deltaSwingDb = deltaSwingDb
+        self.deltaHfWhine = deltaHfWhine
+        self.verdict = verdict
+    }
+}
+
 @MainActor
 final class FanSymphonyModel: ObservableObject {
     @Published var target: TargetSelection = .all
@@ -19,11 +62,25 @@ final class FanSymphonyModel: ObservableObject {
     @Published var baselineSnapshot: AcousticSnapshot? = nil
     @Published var waterfallHistory: [[Double]] = []
     @Published var spectrumViewMode: Int = 2   // 0=Spectrum, 1=Waterfall, 2=Split
-    @Published var beatViewMode: Int = 0       // 0=5-Band Warble Radar, 1=Envelope Beat Graph
+    @Published var spectrumFullRange: Bool = true
+    @Published var beatViewMode: Int = 0       // 0=7-Band Warble Radar, 1=Envelope Beat Graph
     @Published var soloingBandLabel: String? = nil
     @Published var warbleHunterResults: [(z0: Int, z1: Int, score: Double, warbleHz: Double, swingDb: Double, splDba: Double)] = []
+    @Published var alphaBetaHunterResults: [(alphaPwm: Int, betaPwm: Int, caseSpread: Bool, score: Double, warbleHz: Double, swingDb: Double, hfWhine: Double, splDba: Double)] = []
+    @Published var roomDiagnosis: RoomClashDiagnosis? = nil
+    @Published var autoHuntWatch: Bool = false
+    @Published var autoHuntAutoNudge: Bool = false
+    @Published var experimentLog: [ExperimentRecord] = []
+    @Published var continuousExperiments: Bool = false
+    @Published var experimentCycleCount: Int = 0
+    @Published var rightTabMode: Int = 0   // 0=α+β Chords, 1=Delta ↔ TT, 2=Experiments
     @Published var historyBeatHz: [Double] = []
     @Published var historyDissonance: [Double] = []
+    private var consecutiveAlertTicks: Int = 0
+    private var lastAutoNudgeDate: Date? = nil
+    private var lastExperimentCycleDate: Date? = nil
+    private var exploredExperimentKeys: Set<String> = []
+    private var micStartDate: Date? = nil
 
     @Published var alphaState = NodeLiveState(host: FleetRuntimeConfig.shared.primaryHost)
     @Published var betaState = NodeLiveState(host: FleetRuntimeConfig.shared.secondaryHost)
@@ -140,6 +197,7 @@ final class FanSymphonyModel: ObservableObject {
         do {
             try mic.start()
             micActive = true
+            micStartDate = Date()
             if streamToAlpha {
                 rawStreamer.start()
                 log("Recording & streaming 48 kHz live PCM -> alpha:19110 (\(mic.inputName))")
@@ -246,7 +304,7 @@ final class FanSymphonyModel: ObservableObject {
     private func currentStaticBackgroundHz() -> [Double] {
         var bg = staticRoomPeaksHz
         func addBg(_ f: Double) {
-            guard f >= 100.0 && f <= 2200.0 else { return }
+            guard f >= 100.0 && f <= 6500.0 else { return }
             let rf = round(f)
             if !bg.contains(where: { abs($0 - rf) <= 4.0 }) {
                 bg.append(rf)
@@ -260,21 +318,26 @@ final class FanSymphonyModel: ObservableObject {
                 }
             }
         }
-        // Inject explicit live obstacle harmonics from TT/Delta/Zeta/PSU RPM telemetry
+        // Inject explicit live obstacle harmonics (1x..3x) from TT/Delta/Zeta/PSU RPM telemetry
         for rpm in deltaState.blackholeRpms where rpm > 400 {
             addBg(rpm * 11.0 / 60.0)
             addBg(rpm * 22.0 / 60.0)
+            addBg(rpm * 33.0 / 60.0)
         }
         for (name, rpm) in deltaState.caseFanRpms where rpm > 400 && name != "FANB" {
             addBg(rpm * 7.0 / 60.0)
+            addBg(rpm * 14.0 / 60.0)
             addBg(rpm * 9.0 / 60.0)
         }
         for rpm in zetaState.gpuFanRpms where rpm > 400 {
             addBg(rpm * 15.0 / 60.0)
+            addBg(rpm * 30.0 / 60.0)
+            addBg(rpm * 45.0 / 60.0)
         }
         for prpm in [alphaState.psu0Rpm, alphaState.psu1Rpm].compactMap({ $0 }) where prpm > 3000 {
             addBg(prpm * 5.0 / 60.0)
             addBg(prpm * 7.0 / 60.0)
+            addBg(prpm * 10.0 / 60.0)
         }
         if let aFp = alphaFingerprint {
             for f in aFp.staticBackgroundPeaksHz { addBg(f) }
@@ -339,8 +402,11 @@ final class FanSymphonyModel: ObservableObject {
         }.value
 
         self.snapshot = snap
-        if !snap.spectrumBinsDba.isEmpty {
-            self.waterfallHistory.append(snap.spectrumBinsDba)
+        let diag = AcousticEngine.diagnoseRoomClashes(snapshot: snap)
+        self.roomDiagnosis = diag
+        let activeBins = spectrumFullRange ? snap.spectrumFullBinsDba : snap.spectrumBinsDba
+        if !activeBins.isEmpty {
+            self.waterfallHistory.append(activeBins)
             if self.waterfallHistory.count > 72 {
                 self.waterfallHistory.removeFirst(self.waterfallHistory.count - 72)
             }
@@ -350,6 +416,43 @@ final class FanSymphonyModel: ObservableObject {
         if self.historyBeatHz.count > 40 { self.historyBeatHz.removeFirst() }
         self.historyDissonance.append(snap.dissonanceScore)
         if self.historyDissonance.count > 40 { self.historyDissonance.removeFirst() }
+
+        if continuousExperiments && !isBusy {
+            let warmedUp = micStartDate.map { Date().timeIntervalSince($0) >= 8.0 } ?? true
+            let cooledDown = lastExperimentCycleDate.map { Date().timeIntervalSince($0) >= 180.0 } ?? true
+            if warmedUp && cooledDown && (experimentCycleCount == 0 || diag.severity == "alert") {
+                lastExperimentCycleDate = Date()
+                runActiveExperimentCycle()
+            }
+        } else if autoHuntWatch && !isBusy {
+            if diag.severity == "alert" {
+                consecutiveAlertTicks += 1
+                if consecutiveAlertTicks == 20 {
+                    log("⚠️ Watch Alert: \(diag.headline) — \(diag.detail)")
+                    let canNudge = lastAutoNudgeDate.map { Date().timeIntervalSince($0) >= 600.0 } ?? true
+                    if autoHuntAutoNudge && canNudge {
+                        if diag.recommendedTarget == "delta" && deltaState.sudoReady {
+                            lastAutoNudgeDate = Date()
+                            consecutiveAlertTicks = 0
+                            log("🤖 Auto-Nudge: launching Delta Full-Spectrum Warble Hunt...")
+                            runDeltaWarbleHunter()
+                        } else if (diag.recommendedTarget == "alphaBeta" || diag.recommendedTarget == "fleet")
+                                    && (alphaState.duoUnlocked == true || betaState.duoUnlocked == true)
+                                    && (alphaState.tctl ?? 99.0) < 88.0
+                                    && (betaState.tctl ?? 99.0) < 88.0 {
+                            lastAutoNudgeDate = Date()
+                            consecutiveAlertTicks = 0
+                            log("🤖 Auto-Nudge: launching α+β Warble & HF Hunt...")
+                            runAlphaBetaWarbleHunter()
+                        }
+                    }
+                }
+            } else if diag.severity == "ok" {
+                consecutiveAlertTicks = 0
+            }
+        } else if !autoHuntWatch {
+            consecutiveAlertTicks = 0
+        }
 
         if streamToAlpha && !rawStreamer.isConnected && !inFlightStream {
             inFlightStream = true
@@ -1573,11 +1676,11 @@ final class FanSymphonyModel: ObservableObject {
         }
     }
 
-    func runDeltaWarbleHunter() {
+    func runDeltaWarbleHunter(autoApply: Bool = true) {
         activeTask?.cancel()
         activeTask = Task {
             isBusy = true
-            busyLabel = "Hunting Delta warble (1% mic sweep)..."
+            busyLabel = "Hunting Delta warble (full-spectrum 1% sweep)..."
             defer {
                 Task { await self.restorePausedHosts() }
                 self.isBusy = false
@@ -1595,126 +1698,894 @@ final class FanSymphonyModel: ObservableObject {
                 log("Delta sudo LOCKED")
                 return
             }
-
-            await refreshFleet(checkDuo: false, includeDeltaZeta: true)
-            let curZ1 = deltaState.zone1Duty ?? 90
-            let z0Grid = [8, 9, 10, 11, 12, 13, 14]
-            var z0Rows: [(z0: Int, z1: Int, score: Double, warbleHz: Double, swingDb: Double, splDba: Double, fans: [String: Double], bh: [Double])] = []
-
-            do {
-                pausedHosts.insert("delta")
-                try await fleet.pauseDeltaDaemon()
-            } catch {
-                log("Warble Hunter pause failed: \(error.localizedDescription)")
-                _ = pausedHosts.remove("delta")
-                return
-            }
-
-            for (i, z0) in z0Grid.enumerated() {
-                if Task.isCancelled { break }
-                busyLabel = "Warble Hunter Case \(i + 1)/\(z0Grid.count): z0=\(z0)% (Noctua \(curZ1)%)"
-                do {
-                    let tel = try await fleet.setDeltaZonesAndReadTelemetry(z0: z0, z1: curZ1)
-                    if (tel.gpuC ?? 0) >= 84.0 || (tel.cpuC ?? 0) >= 89.0 || (tel.ttC ?? 0) >= 87.0 {
-                        log("Thermal guard reached during Warble Hunter — stopping safely")
-                        break
-                    }
-                    if tel.stalled { continue }
-                    try? await Task.sleep(nanoseconds: 3_500_000_000)
-                    let samples = mic.latestSamples(seconds: 3.5)
-                    guard samples.count >= 48_000 else { continue }
-                    let engine = self.dsp
-                    let aRpm = alphaState.cpuRpm
-                    let bRpm = betaState.cpuRpm
-                    let stepTT = tel.bhRpms.isEmpty ? deltaState.blackholeRpms : tel.bhRpms
-                    var hints = buildExtraFanHints(overrideBlackholeRpms: stepTT)
-                    for (fn, rpm) in tel.fans.sorted(by: { $0.key < $1.key }) where rpm > 400 {
-                        hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: [7, 9, 5]))
-                    }
-                    let snap = await Task.detached(priority: .userInitiated) {
-                        engine.analyze(samples: samples, sampleRate: 48_000.0, alphaRpmHint: aRpm, betaRpmHint: bRpm, extraFanHints: hints)
-                    }.value
-                    let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap)
-                    z0Rows.append((z0, curZ1, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, snap.splDba, tel.fans, stepTT))
-                    log(String(format: "Hunter z0=%2d%%: score=%.1f | warble=%.2fHz swing=%.1fdB [%@] | %.1f dBA",
-                               z0, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, wh.maxWarbleBand, snap.splDba))
-                } catch {
-                    log("Hunter z0=\(z0)% error: \(error.localizedDescription)")
-                }
-            }
-
-            let bestZ0 = z0Rows.min(by: { $0.score < $1.score })?.z0 ?? 10
-            let z1Grid = [80, 85, 90, 95, 100]
-            var z1Rows: [(z0: Int, z1: Int, score: Double, warbleHz: Double, swingDb: Double, splDba: Double)] = []
-            for (i, z1) in z1Grid.enumerated() {
-                if Task.isCancelled { break }
-                busyLabel = "Warble Hunter Noctua \(i + 1)/\(z1Grid.count): z0=\(bestZ0)% z1=\(z1)%"
-                do {
-                    let tel = try await fleet.setDeltaZonesAndReadTelemetry(z0: bestZ0, z1: z1)
-                    if (tel.gpuC ?? 0) >= 84.0 || (tel.cpuC ?? 0) >= 89.0 || (tel.ttC ?? 0) >= 87.0 { break }
-                    if tel.stalled { continue }
-                    try? await Task.sleep(nanoseconds: 2_800_000_000)
-                    let samples = mic.latestSamples(seconds: 3.0)
-                    guard samples.count >= 48_000 else { continue }
-                    let engine = self.dsp
-                    let aRpm = alphaState.cpuRpm
-                    let bRpm = betaState.cpuRpm
-                    let stepTT = tel.bhRpms.isEmpty ? deltaState.blackholeRpms : tel.bhRpms
-                    var hints = buildExtraFanHints(overrideBlackholeRpms: stepTT)
-                    for (fn, rpm) in tel.fans.sorted(by: { $0.key < $1.key }) where rpm > 400 {
-                        hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: [7, 9, 5]))
-                    }
-                    let snap = await Task.detached(priority: .userInitiated) {
-                        engine.analyze(samples: samples, sampleRate: 48_000.0, alphaRpmHint: aRpm, betaRpmHint: bRpm, extraFanHints: hints)
-                    }.value
-                    let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap)
-                    z1Rows.append((bestZ0, z1, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, snap.splDba))
-                    log(String(format: "Hunter Noctua z1=%3d%%: score=%.1f | warble=%.2fHz swing=%.1fdB | %.1f dBA",
-                               z1, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, snap.splDba))
-                } catch {
-                    log("Hunter z1=\(z1)% error: \(error.localizedDescription)")
-                }
-            }
-
-            if !z0Rows.isEmpty && !Task.isCancelled {
-                let minZ0Score = z0Rows.map { $0.score }.min() ?? 0.0
-                var z0PenMap: [String: Double] = ["15": 20.0, "16": 22.0, "20": 26.0, "22": 30.0]
-                for r in z0Rows {
-                    let excess = max(0.0, (r.score - minZ0Score) * 1.4)
-                    z0PenMap["\(r.z0)"] = (min(35.0, excess) * 10.0).rounded() / 10.0
-                }
-                var z1PenMap: [String: Double] = ["75": 8.0]
-                let minZ1Score = z1Rows.map { $0.score }.min() ?? 0.0
-                for r in z1Rows {
-                    let excess = max(0.0, (r.score - minZ1Score) * 1.2)
-                    z1PenMap["\(r.z1)"] = (min(25.0, excess) * 10.0).rounded() / 10.0
-                }
-                let profileObj: [String: Any] = [
-                    "schema": "gpufand-acoustic-profile/v1",
-                    "source": "fansymphony-warble-hunter-v1",
-                    "ts": Date().timeIntervalSince1970,
-                    "best_z0": bestZ0,
-                    "best_z1": z1Rows.min(by: { $0.score < $1.score })?.z1 ?? curZ1,
-                    "z0_penalty": z0PenMap,
-                    "z1_penalty": z1PenMap
-                ]
-                if let pData = try? JSONSerialization.data(withJSONObject: profileObj, options: [.prettyPrinted, .sortedKeys]) {
-                    do {
-                        try await fleet.uploadDeltaAcousticProfile(jsonData: pData)
-                        let z0Cap = max(12, min(14, bestZ0 + 1))
-                        try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: true, z1Fixed: 75)
-                        pausedHosts.remove("delta")
-                        let bestZ1Val = z1Rows.min(by: { $0.score < $1.score })?.z1 ?? curZ1
-                        self.warbleHunterResults = (z0Rows.map { ($0.z0, $0.z1, $0.score, $0.warbleHz, $0.swingDb, $0.splDba) } + z1Rows)
-                            .sorted { $0.score < $1.score }
-                        log("Warble Hunter saved 24/7 profile to delta (/etc/gpufand/acoustic_profile.json): Best Case z0=\(bestZ0)% (cap \(z0Cap)%), Noctua z1=\(bestZ1Val)%")
-                    } catch {
-                        log("Failed saving room profile: \(error.localizedDescription)")
-                    }
-                }
-            }
+            await executeDeltaWarbleHunt(autoApply: autoApply)
             await restorePausedHosts()
             await refreshFleet(checkDuo: false, includeDeltaZeta: true)
+        }
+    }
+
+    private func executeDeltaWarbleHunt(autoApply: Bool) async {
+        await refreshFleet(checkDuo: false, includeDeltaZeta: true)
+        let curZ1 = deltaState.zone1Duty ?? 90
+        let z0Grid = [8, 9, 10, 11, 12, 13, 14]
+        let roomObs = currentStaticBackgroundHz()
+        var z0Rows: [(z0: Int, z1: Int, score: Double, warbleHz: Double, swingDb: Double, hfWhine: Double, flatness: Double, splDba: Double, fans: [String: Double], bh: [Double])] = []
+
+        do {
+            pausedHosts.insert("delta")
+            try await fleet.pauseDeltaDaemon()
+        } catch {
+            log("Warble Hunter pause failed: \(error.localizedDescription)")
+            _ = pausedHosts.remove("delta")
+            return
+        }
+
+        for (i, z0) in z0Grid.enumerated() {
+            if Task.isCancelled { break }
+            busyLabel = "Delta Full-Spec Hunt \(i + 1)/\(z0Grid.count): z0=\(z0)% (Noctua \(curZ1)%)"
+            do {
+                let tel = try await fleet.setDeltaZonesAndReadTelemetry(z0: z0, z1: curZ1)
+                if (tel.gpuC ?? 0) >= 84.0 || (tel.cpuC ?? 0) >= 89.0 || (tel.ttC ?? 0) >= 87.0 {
+                    log("Thermal guard reached during Delta Warble Hunter — stopping safely")
+                    break
+                }
+                if tel.stalled { continue }
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                let samples = mic.latestSamples(seconds: 3.5)
+                guard samples.count >= 48_000 else { continue }
+                let engine = self.dsp
+                let aRpm = alphaState.cpuRpm
+                let bRpm = betaState.cpuRpm
+                let stepTT = tel.bhRpms.isEmpty ? deltaState.blackholeRpms : tel.bhRpms
+                var hints = buildExtraFanHints(overrideBlackholeRpms: stepTT)
+                for (fn, rpm) in tel.fans.sorted(by: { $0.key < $1.key }) where rpm > 400 {
+                    hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: [7, 9, 5]))
+                }
+                let snap = await Task.detached(priority: .userInitiated) {
+                    engine.analyze(samples: samples, sampleRate: 48_000.0, alphaRpmHint: aRpm, betaRpmHint: bRpm, extraFanHints: hints)
+                }.value
+                let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
+                let ttSc = AcousticEngine.computeDeltaTTScore(fans: tel.fans, ttRpms: stepTT, z0: z0, z1: curZ1, snapshot: snap, roomObstacleHz: roomObs)
+                let combined = wh.score * 0.70 + ttSc.cost * 0.30
+                z0Rows.append((z0, curZ1, combined, wh.maxWarbleHz, wh.maxWarbleSwing, snap.hfWhineScore, snap.spectralFlatness, snap.splDba, tel.fans, stepTT))
+                log(String(format: "δ Hunt z0=%2d%%: score=%.1f | warble=%.2fHz swing=%.1fdB [%@] | HF=%.0f | Flat=%.0f%% | %.1f dBA",
+                           z0, combined, wh.maxWarbleHz, wh.maxWarbleSwing, wh.maxWarbleBand, snap.hfWhineScore, snap.spectralFlatness * 100.0, snap.splDba))
+            } catch {
+                log("δ Hunt z0=\(z0)% error: \(error.localizedDescription)")
+            }
+        }
+
+        let bestZ0 = z0Rows.min(by: { $0.score < $1.score })?.z0 ?? 10
+        let z1Grid = [80, 85, 90, 95, 100]
+        var z1Rows: [(z0: Int, z1: Int, score: Double, warbleHz: Double, swingDb: Double, splDba: Double)] = []
+        for (i, z1) in z1Grid.enumerated() {
+            if Task.isCancelled { break }
+            busyLabel = "Delta Noctua Hunt \(i + 1)/\(z1Grid.count): z0=\(bestZ0)% z1=\(z1)%"
+            do {
+                let tel = try await fleet.setDeltaZonesAndReadTelemetry(z0: bestZ0, z1: z1)
+                if (tel.gpuC ?? 0) >= 84.0 || (tel.cpuC ?? 0) >= 89.0 || (tel.ttC ?? 0) >= 87.0 { break }
+                if tel.stalled { continue }
+                try? await Task.sleep(nanoseconds: 2_800_000_000)
+                let samples = mic.latestSamples(seconds: 3.0)
+                guard samples.count >= 48_000 else { continue }
+                let engine = self.dsp
+                let aRpm = alphaState.cpuRpm
+                let bRpm = betaState.cpuRpm
+                let stepTT = tel.bhRpms.isEmpty ? deltaState.blackholeRpms : tel.bhRpms
+                var hints = buildExtraFanHints(overrideBlackholeRpms: stepTT)
+                for (fn, rpm) in tel.fans.sorted(by: { $0.key < $1.key }) where rpm > 400 {
+                    hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: [7, 9, 5]))
+                }
+                let snap = await Task.detached(priority: .userInitiated) {
+                    engine.analyze(samples: samples, sampleRate: 48_000.0, alphaRpmHint: aRpm, betaRpmHint: bRpm, extraFanHints: hints)
+                }.value
+                let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
+                z1Rows.append((bestZ0, z1, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, snap.splDba))
+                log(String(format: "δ Hunt Noctua z1=%3d%%: score=%.1f | warble=%.2fHz swing=%.1fdB | HF=%.0f | %.1f dBA",
+                           z1, wh.score, wh.maxWarbleHz, wh.maxWarbleSwing, snap.hfWhineScore, snap.splDba))
+            } catch {
+                log("δ Hunt z1=\(z1)% error: \(error.localizedDescription)")
+            }
+        }
+
+        if !z0Rows.isEmpty && !Task.isCancelled && autoApply {
+            let bestZ0Row = z0Rows.min(by: { $0.score < $1.score })
+            let minZ0Score = bestZ0Row?.score ?? 0.0
+            var z0PenMap: [String: Double] = ["15": 20.0, "16": 22.0, "20": 26.0, "22": 30.0]
+            for r in z0Rows {
+                let excess = max(0.0, (r.score - minZ0Score) * 1.4)
+                z0PenMap["\(r.z0)"] = (min(35.0, excess) * 10.0).rounded() / 10.0
+            }
+            var z1PenMap: [String: Double] = ["75": 8.0]
+            let minZ1Score = z1Rows.map { $0.score }.min() ?? 0.0
+            for r in z1Rows {
+                let excess = max(0.0, (r.score - minZ1Score) * 1.2)
+                z1PenMap["\(r.z1)"] = (min(25.0, excess) * 10.0).rounded() / 10.0
+            }
+            let profileObj: [String: Any] = [
+                "schema": "gpufand-acoustic-profile/v1",
+                "source": "fansymphony-warble-hunter-v2",
+                "mode": "fullSpectrum",
+                "ts": Date().timeIntervalSince1970,
+                "best_z0": bestZ0,
+                "best_z1": z1Rows.min(by: { $0.score < $1.score })?.z1 ?? curZ1,
+                "hf_whine_score": bestZ0Row?.hfWhine ?? 0.0,
+                "spectral_flatness": bestZ0Row?.flatness ?? 0.0,
+                "z0_penalty": z0PenMap,
+                "z1_penalty": z1PenMap
+            ]
+            if let pData = try? JSONSerialization.data(withJSONObject: profileObj, options: [.prettyPrinted, .sortedKeys]) {
+                do {
+                    try await fleet.uploadDeltaAcousticProfile(jsonData: pData)
+                    let z0Cap = max(12, min(14, bestZ0 + 1))
+                    try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: true, z1Fixed: 75)
+                    pausedHosts.remove("delta")
+                    let bestZ1Val = z1Rows.min(by: { $0.score < $1.score })?.z1 ?? curZ1
+                    self.warbleHunterResults = (z0Rows.map { ($0.z0, $0.z1, $0.score, $0.warbleHz, $0.swingDb, $0.splDba) } + z1Rows)
+                        .sorted { $0.score < $1.score }
+                    log("Delta Full-Spectrum profile saved (/etc/gpufand/acoustic_profile.json): Case z0=\(bestZ0)% (cap \(z0Cap)%), Noctua z1=\(bestZ1Val)%")
+                } catch {
+                    log("Failed saving room profile: \(error.localizedDescription)")
+                }
+            }
+        }
+        await restorePausedHosts()
+    }
+
+    func runAlphaBetaWarbleHunter(autoApply: Bool = true) {
+        let rawCpu = selectedCpuHosts()
+        let hosts = rawCpu.isEmpty ? (target == .all ? ["alpha", "beta"] : []) : rawCpu
+        guard !hosts.isEmpty else {
+            log("Switch Target to All or Alpha + Beta to hunt α+β warbles & HF whine")
+            return
+        }
+        activeTask?.cancel()
+        activeTask = Task {
+            isBusy = true
+            busyLabel = "Hunting α+β warbles & HF whine (50–8000 Hz)..."
+            defer {
+                Task { await self.restorePausedHosts() }
+                self.isBusy = false
+                self.busyLabel = ""
+            }
+            if !micActive {
+                await startMic()
+                guard micActive else {
+                    log("α+β Warble Hunter aborted — microphone unavailable")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            for h in hosts {
+                var ok = await fleet.checkSudo(h)
+                if !ok {
+                    busyLabel = "Approve Duo push for \(h.capitalized)..."
+                    log("Requesting Duo push for \(h) (30m) — approve on phone...")
+                    let res = await fleet.unlockDuo30m(h)
+                    ok = res.ok
+                    if !ok {
+                        log("\(h) Duo unlock failed: \(res.message)")
+                        return
+                    }
+                    log("\(h) Duo UNLOCKED (30m)")
+                    await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+                }
+            }
+            let baseSnap = snapshot
+            await executeAlphaBetaWarbleHunt(hosts: hosts, autoApply: autoApply)
+            await restorePausedHosts()
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+            let postSamples = mic.latestSamples(seconds: 3.5)
+            if postSamples.count >= 48_000 {
+                let engine = self.dsp
+                let aRpm = alphaState.cpuRpm
+                let bRpm = betaState.cpuRpm
+                let hints = buildExtraFanHints()
+                let postSnap = await Task.detached(priority: .userInitiated) {
+                    engine.analyze(samples: postSamples, sampleRate: 48_000.0, alphaRpmHint: aRpm, betaRpmHint: bRpm, extraFanHints: hints)
+                }.value
+                let bSw = baseSnap.map { String(format: "%.1f", AcousticEngine.computeWarbleHunterScore(snapshot: $0, mode: .alphaBetaHF).maxWarbleSwing) } ?? "--"
+                let pSw = String(format: "%.1f", AcousticEngine.computeWarbleHunterScore(snapshot: postSnap, mode: .alphaBetaHF).maxWarbleSwing)
+                let bHf = baseSnap.map { String(format: "%.0f", $0.hfWhineScore) } ?? "--"
+                log(String(format: "α+β Hunt complete! Swing %@→%@ dB • HF Whine %@→%.0f/100 • Flat %.0f%% • %.1f dBA",
+                           bSw, pSw, bHf, postSnap.hfWhineScore, postSnap.spectralFlatness * 100.0, postSnap.splDba))
+            }
+        }
+    }
+
+    private func executeAlphaBetaWarbleHunt(hosts: [String], autoApply: Bool) async {
+        await refreshFleet(checkDuo: false, includeDeltaZeta: true)
+        let aFp = alphaFingerprint ?? defaultAlphaFingerprint()
+        let bFp = betaFingerprint ?? defaultBetaFingerprint()
+        let bgHz = currentStaticBackgroundHz()
+
+        let aTctl = alphaState.tctl ?? 82.0
+        let bTctl = betaState.tctl ?? 80.0
+        let curA = max(60, min(98, alphaState.cpuDuty > 35 ? alphaState.cpuDuty : 80))
+        let curB = max(48, min(95, betaState.cpuDuty > 35 ? betaState.cpuDuty : 64))
+        let minSafeA = aTctl >= 88.0 ? 82 : (aTctl >= 84.0 ? 74 : 64)
+        let minSafeB = bTctl >= 88.0 ? 72 : (bTctl >= 84.0 ? 60 : 50)
+
+        let topHarmonic = AcousticOptimizer.suggestTopChords(
+            alpha: aFp,
+            beta: bFp,
+            alphaMinPwm: minSafeA,
+            alphaMaxPwm: 95,
+            betaMinPwm: minSafeB,
+            betaMaxPwm: 88,
+            maxCandidates: 4
+        )
+
+        var trialPlan: [(pa: Int, pb: Int, spread: Bool)] = [(curA, curB, false)]
+        for c in topHarmonic {
+            let entry = (c.alphaPwm, c.betaPwm, false)
+            if !trialPlan.contains(where: { $0.pa == entry.0 && $0.pb == entry.1 && $0.spread == entry.2 }) {
+                trialPlan.append(entry)
+            }
+        }
+        // Add fine Beta detuning nudges off current operating duty (never 1:1 unison)
+        for deltaB in [-4, 4, -7] {
+            let candB = max(minSafeB, min(90, curB + deltaB))
+            let rpmA = AcousticEngine.interpolateTable(aFp.pwmToRpm, x: Double(curA))
+            let rpmB = AcousticEngine.interpolateTable(bFp.pwmToRpm, x: Double(candB))
+            if abs(rpmA - rpmB) >= 420.0 && !trialPlan.contains(where: { $0.pa == curA && $0.pb == candB && !$0.spread }) {
+                trialPlan.append((curA, candB, false))
+            }
+        }
+        // Test staggered case fan offsets (0/+3/+6/+9 on CASE_PWMS) on the top predicted chord
+        let topPair = topHarmonic.first.map { ($0.alphaPwm, $0.betaPwm) } ?? (curA, curB)
+        trialPlan.append((topPair.0, topPair.1, true))
+        if trialPlan.count > 8 {
+            trialPlan = Array(trialPlan.prefix(8))
+        }
+
+        for h in hosts {
+            do {
+                pausedHosts.insert(h)
+                try await fleet.pauseDaemonForControl(h)
+            } catch {
+                log("α+β Hunt pause failed on \(h): \(error.localizedDescription)")
+                await restorePausedHosts()
+                return
+            }
+        }
+
+        struct AlphaBetaHuntRow {
+            let pa: Int
+            let pb: Int
+            let spread: Bool
+            let score: Double
+            let whScore: Double
+            let ctrlCost: Double
+            let warbleHz: Double
+            let swingDb: Double
+            let hfWhine: Double
+            let flatness: Double
+            let splDba: Double
+            let alphaRpm: Double
+            let betaRpm: Double
+        }
+
+        var rows: [AlphaBetaHuntRow] = []
+        var avoidBandsA: [(Int, Int)] = []
+        var avoidBandsB: [(Int, Int)] = []
+
+        for (idx, tr) in trialPlan.enumerated() {
+            if Task.isCancelled { break }
+            let tag = tr.spread ? " [CaseSpread]" : ""
+            busyLabel = "α+β Hunt \(idx + 1)/\(trialPlan.count): α=\(tr.pa)% β=\(tr.pb)%\(tag)"
+
+            var skipThermally = false
+            if hosts.contains("alpha"), let tc = await fleet.readTctlOnly("alpha"), tc >= 92.0 && tr.pa < 94 {
+                log("α Tctl=\(String(format: "%.1f", tc))°C >= 92°C — skipping α=\(tr.pa)%")
+                skipThermally = true
+            }
+            if hosts.contains("beta"), let tc = await fleet.readTctlOnly("beta"), tc >= 92.0 && tr.pb < 94 {
+                log("β Tctl=\(String(format: "%.1f", tc))°C >= 92°C — skipping β=\(tr.pb)%")
+                skipThermally = true
+            }
+            if skipThermally { continue }
+
+            let baseCase = max(45, min(91, (max(alphaState.caseDuty, betaState.caseDuty) > 40 ? max(alphaState.caseDuty, betaState.caseDuty) : 88) - 9))
+            let spreadMap: [Int: Int]? = tr.spread ? [0: baseCase, 1: min(100, baseCase + 3), 2: min(100, baseCase + 6), 4: min(100, baseCase + 9)] : nil
+
+            var rpmA = AcousticEngine.interpolateTable(aFp.pwmToRpm, x: Double(tr.pa))
+            var rpmB = AcousticEngine.interpolateTable(bFp.pwmToRpm, x: Double(tr.pb))
+            if hosts.contains("alpha") {
+                if let tA = try? await fleet.setHostFanDuties("alpha", cpuDuty: tr.pa, caseDuties: spreadMap), let sr = tA.sysFan3 {
+                    rpmA = sr
+                }
+            }
+            if hosts.contains("beta") {
+                if let tB = try? await fleet.setHostFanDuties("beta", cpuDuty: tr.pb, caseDuties: spreadMap), let sr = tB.sysFan3 {
+                    rpmB = sr
+                }
+            }
+
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            let samples = mic.latestSamples(seconds: 3.5)
+            guard samples.count >= 48_000 else { continue }
+            let engine = self.dsp
+            let extraHints = buildExtraFanHints(alphaRpm: rpmA, betaRpm: rpmB)
+            let snap = await Task.detached(priority: .userInitiated) {
+                engine.analyze(samples: samples, sampleRate: 48_000.0, alphaRpmHint: rpmA, betaRpmHint: rpmB, extraFanHints: extraHints)
+            }.value
+
+            let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .alphaBetaHF)
+            let aBpf = rpmA / 60.0 * Double(aFp.inferredBladeCount)
+            let bBpf = rpmB / 60.0 * Double(bFp.inferredBladeCount)
+            let ctrl = AcousticEngine.computeControllableScore(snapshot: snap, alphaBpfHz: aBpf, betaBpfHz: bBpf, staticBgHz: bgHz)
+            let combined = wh.score * 0.65 + ctrl.cost * 0.35
+
+            if wh.maxWarbleSwing >= 8.5 || snap.hfWhineScore >= 48.0 {
+                let rAi = Int(round(rpmA))
+                let rBi = Int(round(rpmB))
+                if rAi >= 3200 && rAi <= 9200 { avoidBandsA.append((rAi - 110, rAi + 110)) }
+                if rBi >= 3200 && rBi <= 9200 { avoidBandsB.append((rBi - 110, rBi + 110)) }
+            }
+
+            rows.append(AlphaBetaHuntRow(
+                pa: tr.pa, pb: tr.pb, spread: tr.spread,
+                score: combined, whScore: wh.score, ctrlCost: ctrl.cost,
+                warbleHz: wh.maxWarbleHz, swingDb: wh.maxWarbleSwing,
+                hfWhine: snap.hfWhineScore, flatness: snap.spectralFlatness,
+                splDba: snap.splDba, alphaRpm: rpmA, betaRpm: rpmB
+            ))
+            log(String(format: "α+β Hunt %d/%d (%d%%/%d%%%@): score=%.1f | warble=%.2fHz %.1fdB [%@] | HF=%.0f | Flat=%.0f%%",
+                       idx + 1, trialPlan.count, tr.pa, tr.pb, tag, combined, wh.maxWarbleHz, wh.maxWarbleSwing, wh.maxWarbleBand, snap.hfWhineScore, snap.spectralFlatness * 100.0))
+        }
+
+        guard !rows.isEmpty, !Task.isCancelled else {
+            await restorePausedHosts()
+            return
+        }
+        rows.sort { $0.score < $1.score }
+        self.alphaBetaHunterResults = rows.map { ($0.pa, $0.pb, $0.spread, $0.score, $0.warbleHz, $0.swingDb, $0.hfWhine, $0.splDba) }
+
+        if let win = rows.first {
+            let winCand = ChordCandidate(
+                alphaPwm: win.pa, betaPwm: win.pb,
+                alphaEstRpm: win.alphaRpm, betaEstRpm: win.betaRpm,
+                ratioLabel: String(format: "%.2f", min(win.alphaRpm, win.betaRpm) / max(win.alphaRpm, win.betaRpm, 1.0)),
+                predictedCost: win.score, predictedDissonance: win.hfWhine, predictedBeatHz: win.warbleHz,
+                measuredDba: win.splDba, measuredDissonance: win.hfWhine, measuredBeatHz: win.warbleHz,
+                measuredSwingDb: win.swingDb, measuredCost: win.score,
+                note: win.spread ? "HF Hunt Winner (CaseSpread)" : "HF Hunt Winner"
+            )
+            var mergedCands = candidates.filter { !($0.alphaPwm == win.pa && $0.betaPwm == win.pb) }
+            mergedCands.insert(winCand, at: 0)
+            self.candidates = Array(mergedCands.prefix(6))
+
+            let curves = AcousticOptimizer.synthesizeScalingCurves(
+                alpha: aFp,
+                beta: bFp,
+                staticBgHz: bgHz,
+                liveWinner: winCand,
+                currentAlphaTctl: alphaState.tctl,
+                currentBetaTctl: betaState.tctl
+            )
+            self.synthesizedCurves = curves
+
+            if autoApply {
+                func mergeBands(existing: String, extra: [(Int, Int)]) -> String {
+                    var parsed: [(Int, Int)] = existing.split(separator: ",").compactMap { seg in
+                        let p = seg.split(separator: ":")
+                        guard p.count == 2, let lo = Int(p[0]), let hi = Int(p[1]) else { return nil }
+                        return (lo, hi)
+                    }
+                    parsed.append(contentsOf: extra)
+                    guard !parsed.isEmpty else { return "" }
+                    parsed.sort { $0.0 < $1.0 }
+                    var out: [(Int, Int)] = []
+                    for iv in parsed {
+                        if let last = out.last, iv.0 <= last.1 + 40 {
+                            out[out.count - 1] = (last.0, max(last.1, iv.1))
+                        } else {
+                            out.append(iv)
+                        }
+                    }
+                    return out.prefix(6).map { "\($0.0):\($0.1)" }.joined(separator: ",")
+                }
+                let finalAvoidA = mergeBands(existing: curves.avoidRpmBandsAlpha, extra: avoidBandsA)
+                let finalAvoidB = mergeBands(existing: curves.avoidRpmBandsBeta, extra: avoidBandsB)
+                busyLabel = "Applying α+β winner (α=\(win.pa)% β=\(win.pb)% + v3 noise-shaping)..."
+                do {
+                    if hosts.contains("alpha") {
+                        try await fleet.applyConfig(
+                            host: "alpha",
+                            rpmTable: alphaFingerprint?.pwmToRpm,
+                            harmonicRatios: curves.harmonicRatios,
+                            cpuCurve: curves.alphaCurve,
+                            avoidRpmBands: finalAvoidA,
+                            caseCurve: curves.caseCurve,
+                            emergencyC: curves.alphaEmergencyC,
+                            caseSpreadOffsets: "0,3,6,9",
+                            syncDaemon: true
+                        )
+                        pausedHosts.remove("alpha")
+                    }
+                    if hosts.contains("beta") {
+                        try await fleet.applyConfig(
+                            host: "beta",
+                            rpmTable: betaFingerprint?.pwmToRpm,
+                            harmonicRatios: curves.harmonicRatios,
+                            cpuCurve: curves.betaCurve,
+                            avoidRpmBands: finalAvoidB,
+                            caseCurve: curves.caseCurve,
+                            caseSpreadOffsets: "0,3,6,9",
+                            syncDaemon: true
+                        )
+                        pausedHosts.remove("beta")
+                    }
+                    log("Applied α+β HF Hunt curves + CaseSpread(0,3,6,9) + v3 broadband daemon (α=\(curves.alphaCurve) | β=\(curves.betaCurve))")
+                } catch {
+                    log("α+β Hunt apply error: \(error.localizedDescription)")
+                }
+            }
+        }
+        await restorePausedHosts()
+    }
+
+    func runFullFleetHuntAndCalibrate() {
+        let hosts = selectedHosts()
+        let cpuHosts = selectedCpuHosts()
+        let huntDelta = hosts.contains("delta")
+        guard !hosts.isEmpty else {
+            log("Switch Target off 'Listen Only' before running Full-Fleet Hunt")
+            return
+        }
+        activeTask?.cancel()
+        activeTask = Task {
+            isBusy = true
+            busyLabel = "Starting Full-Fleet Acoustic Hunt (50–8000 Hz)..."
+            defer {
+                Task { await self.restorePausedHosts() }
+                self.isBusy = false
+                self.busyLabel = ""
+            }
+            if !micActive {
+                busyLabel = "Starting microphone..."
+                await startMic()
+                guard micActive else {
+                    log("Full-Fleet Hunt aborted — microphone unavailable")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+            let baseSnap = snapshot
+
+            for h in hosts {
+                if Task.isCancelled { return }
+                let hasSudo = await fleet.checkSudo(h)
+                if !hasSudo {
+                    busyLabel = "Approve Duo push on phone for \(h.capitalized)..."
+                    log("Requesting Duo push for \(h) (30m) — approve on phone...")
+                    let res = await fleet.unlockDuo30m(h)
+                    guard res.ok else {
+                        log("Full-Fleet Hunt aborted — \(h) Duo unlock failed: \(res.message)")
+                        return
+                    }
+                    log("\(h) Duo UNLOCKED (30m)")
+                    await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+                }
+            }
+
+            if !cpuHosts.isEmpty && !Task.isCancelled {
+                await executeAlphaBetaWarbleHunt(hosts: cpuHosts, autoApply: true)
+            }
+            if huntDelta && !Task.isCancelled {
+                await executeDeltaWarbleHunt(autoApply: true)
+            }
+
+            await restorePausedHosts()
+            busyLabel = "Verifying settled fleet acoustics (4s)..."
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+            let postSamples = mic.latestSamples(seconds: 4.0)
+            if postSamples.count >= 48_000 {
+                let extraHints = buildExtraFanHints()
+                let aRpm = alphaState.cpuRpm
+                let bRpm = betaState.cpuRpm
+                let engine = self.dsp
+                let postSnap = await Task.detached(priority: .userInitiated) {
+                    engine.analyze(samples: postSamples, sampleRate: 48_000.0, alphaRpmHint: aRpm, betaRpmHint: bRpm, extraFanHints: extraHints)
+                }.value
+                self.roomDiagnosis = AcousticEngine.diagnoseRoomClashes(snapshot: postSnap)
+                let bCost = baseSnap.map { String(format: "%.1f", $0.compositeCost) } ?? "--"
+                let bHf = baseSnap.map { String(format: "%.0f", $0.hfWhineScore) } ?? "--"
+                let bSwing = baseSnap.map { String(format: "%.1f", max($0.beatSwingDb, $0.narrowbandSwingDb)) } ?? "--"
+                log(String(format: "Full-Fleet Hunt complete! Cost %@→%.1f | Swing %@→%.1f dB | HF Whine %@→%.0f | Flat %.0f%%",
+                           bCost, postSnap.compositeCost,
+                           bSwing, max(postSnap.beatSwingDb, postSnap.narrowbandSwingDb),
+                           bHf, postSnap.hfWhineScore,
+                           postSnap.spectralFlatness * 100.0))
+            }
+        }
+    }
+
+    func appendExperimentRecord(_ rec: ExperimentRecord) {
+        experimentLog.insert(rec, at: 0)
+        if experimentLog.count > 60 {
+            experimentLog.removeLast(experimentLog.count - 60)
+        }
+    }
+
+    func clearExperimentLog() {
+        experimentLog.removeAll()
+        exploredExperimentKeys.removeAll()
+        log("Cleared active experiment ledger")
+    }
+
+    func runActiveExperimentCycle() {
+        let hosts = selectedHosts()
+        let cpuHosts = selectedCpuHosts()
+        let allowDelta = hosts.contains("delta")
+        guard !hosts.isEmpty else {
+            log("Switch Target off 'Listen Only' before running experiments")
+            return
+        }
+        activeTask?.cancel()
+        activeTask = Task {
+            isBusy = true
+            rightTabMode = 2
+            busyLabel = "Starting closed-loop experiment cycle..."
+            defer {
+                Task { await self.restorePausedHosts() }
+                self.isBusy = false
+                self.busyLabel = ""
+            }
+            if !micActive {
+                await startMic()
+                guard micActive else {
+                    log("Experiments aborted — microphone unavailable")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+
+            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+            let baseSamples = mic.latestSamples(seconds: 4.0)
+            guard baseSamples.count >= 48_000 else {
+                log("Waiting for 4s mic buffer before running experiments")
+                return
+            }
+            let engine = self.dsp
+            let aRpm0 = alphaState.cpuRpm
+            let bRpm0 = betaState.cpuRpm
+            let baseHints = buildExtraFanHints()
+            let baseSnap = await Task.detached(priority: .userInitiated) {
+                engine.analyze(samples: baseSamples, sampleRate: 48_000.0, alphaRpmHint: aRpm0, betaRpmHint: bRpm0, extraFanHints: baseHints)
+            }.value
+            self.snapshot = baseSnap
+            self.roomDiagnosis = AcousticEngine.diagnoseRoomClashes(snapshot: baseSnap)
+
+            let baseFull = AcousticEngine.computeWarbleHunterScore(snapshot: baseSnap, mode: .fullSpectrum)
+            let baseSwing = max(baseSnap.beatSwingDb, baseSnap.narrowbandSwingDb)
+            let deltaSudo = await fleet.checkSudo("delta")
+            let deltaReady = allowDelta && deltaSudo
+            let alphaSudo = await fleet.checkSudo("alpha")
+            let alphaReady = cpuHosts.contains("alpha") && alphaSudo
+            let betaSudo = await fleet.checkSudo("beta")
+            let betaReady = cpuHosts.contains("beta") && betaSudo
+
+            if !cpuHosts.isEmpty && !alphaReady && !betaReady {
+                appendExperimentRecord(ExperimentRecord(
+                    phase: "Gate",
+                    hypothesis: "α+β CPU/Case spread trials need Duo sudo",
+                    target: "Alpha+Beta",
+                    setting: deltaReady ? "Running Delta trials only" : "Unlock Duo 30m",
+                    beforeScore: baseFull.score,
+                    afterScore: baseFull.score,
+                    deltaDba: 0,
+                    deltaSwingDb: 0,
+                    deltaHfWhine: 0,
+                    verdict: "OBSERVED"
+                ))
+            }
+
+            var anyDeltaMoved = false
+            var bestOverallSwingDrop = 0.0
+
+            // --- Part 1: Delta Full-Spectrum Keep/Revert Micro-Experiments ---
+            if deltaReady && !Task.isCancelled {
+                let curZ0 = max(8, min(14, deltaState.zone0Duty ?? 10))
+                let curZ1 = max(75, min(100, deltaState.zone1Duty ?? 90))
+                let roomObs = currentStaticBackgroundHz()
+                var z0Trials = [curZ0 - 2, curZ0 - 1, curZ0 + 1, curZ0 + 2].filter { $0 >= 8 && $0 <= 14 && $0 != curZ0 }
+                z0Trials = z0Trials.filter { !exploredExperimentKeys.contains("d:\($0):\(curZ1)") }
+                if z0Trials.isEmpty {
+                    exploredExperimentKeys = exploredExperimentKeys.filter { !$0.hasPrefix("d:") }
+                    z0Trials = [curZ0 - 1, curZ0 + 1, curZ0 == 10 ? 12 : 10].filter { $0 >= 8 && $0 <= 14 && $0 != curZ0 }
+                }
+                let altZ1 = curZ1 >= 95 ? 85 : 100
+                var deltaTrials: [(z0: Int, z1: Int, hyp: String)] = z0Trials.prefix(3).map {
+                    ($0, curZ1, "Test Delta Case z0=\($0)% vs BH/Room harmonics")
+                }
+                deltaTrials.append((curZ0, altZ1, "Test Delta Noctua z1=\(altZ1)% vs 2x/HF smoothness"))
+
+                do {
+                    pausedHosts.insert("delta")
+                    try await fleet.pauseDeltaDaemon()
+                    var dResults: [(z0: Int, z1: Int, score: Double, snap: AcousticSnapshot, hyp: String)] = []
+                    for (idx, tr) in deltaTrials.enumerated() {
+                        if Task.isCancelled { break }
+                        exploredExperimentKeys.insert("d:\(tr.z0):\(tr.z1)")
+                        busyLabel = "🧪 Exp δ \(idx + 1)/\(deltaTrials.count): z0=\(tr.z0)% z1=\(tr.z1)%"
+                        let tel = try await fleet.setDeltaZonesAndReadTelemetry(z0: tr.z0, z1: tr.z1)
+                        if (tel.gpuC ?? 0) >= 84.0 || (tel.cpuC ?? 0) >= 89.0 || (tel.ttC ?? 0) >= 87.0 {
+                            appendExperimentRecord(ExperimentRecord(
+                                phase: "Optimize", hypothesis: tr.hyp, target: "Delta",
+                                setting: "z0=\(tr.z0)% z1=\(tr.z1)%",
+                                beforeScore: baseFull.score, afterScore: baseFull.score,
+                                deltaDba: 0, deltaSwingDb: 0, deltaHfWhine: 0, verdict: "THERMAL_SKIP"
+                            ))
+                            break
+                        }
+                        if tel.stalled { continue }
+                        try? await Task.sleep(nanoseconds: 3_500_000_000)
+                        let s = mic.latestSamples(seconds: 3.5)
+                        guard s.count >= 48_000 else { continue }
+                        let stepTT = tel.bhRpms.isEmpty ? deltaState.blackholeRpms : tel.bhRpms
+                        var hints = buildExtraFanHints(overrideBlackholeRpms: stepTT)
+                        for (fn, rpm) in tel.fans.sorted(by: { $0.key < $1.key }) where rpm > 400 {
+                            hints.append(FanRpmHint(label: "Delta \(fn)", rpm: rpm, blades: [7, 9, 5]))
+                        }
+                        let aR = alphaState.cpuRpm
+                        let bR = betaState.cpuRpm
+                        let snap = await Task.detached(priority: .userInitiated) {
+                            engine.analyze(samples: s, sampleRate: 48_000.0, alphaRpmHint: aR, betaRpmHint: bR, extraFanHints: hints)
+                        }.value
+                        let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
+                        let ttSc = AcousticEngine.computeDeltaTTScore(fans: tel.fans, ttRpms: stepTT, z0: tr.z0, z1: tr.z1, snapshot: snap, roomObstacleHz: roomObs)
+                        let trialScore = wh.score * 0.75 + ttSc.cost * 0.25
+                        let swingDrop = baseSwing - max(snap.beatSwingDb, snap.narrowbandSwingDb)
+                        bestOverallSwingDrop = max(bestOverallSwingDrop, swingDrop)
+                        dResults.append((tr.z0, tr.z1, wh.score, snap, tr.hyp))
+                        log(String(format: "🧪 δ Exp z0=%d%% z1=%d%%: score %.1f→%.1f | Δ%.1f dBA | ΔHF %.0f",
+                                   tr.z0, tr.z1, baseFull.score, trialScore, snap.splDba - baseSnap.splDba, snap.hfWhineScore - baseSnap.hfWhineScore))
+                    }
+                    let bestD = dResults.min(by: { $0.score < $1.score })
+                    let keepDelta = (bestD != nil) && (bestD!.score < baseFull.score - 0.8)
+                    for r in dResults {
+                        let isWin = keepDelta && r.z0 == bestD?.z0 && r.z1 == bestD?.z1
+                        appendExperimentRecord(ExperimentRecord(
+                            phase: "Optimize",
+                            hypothesis: r.hyp,
+                            target: "Delta",
+                            setting: "z0=\(r.z0)% z1=\(r.z1)%",
+                            beforeScore: baseFull.score,
+                            afterScore: r.score,
+                            deltaDba: r.snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(r.snap.beatSwingDb, r.snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: r.snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: isWin ? "KEPT" : "REVERTED"
+                        ))
+                    }
+                    if keepDelta, let win = bestD {
+                        anyDeltaMoved = true
+                        let z0Cap = max(12, min(14, win.z0 + 1))
+                        let profObj: [String: Any] = [
+                            "schema": "gpufand-acoustic-profile/v1",
+                            "source": "fansymphony-experiment-v2",
+                            "ts": Date().timeIntervalSince1970,
+                            "best_z0": win.z0,
+                            "best_z1": win.z1,
+                            "hf_whine_score": win.snap.hfWhineScore,
+                            "spectral_flatness": win.snap.spectralFlatness,
+                            "z0_penalty": ["\(win.z0)": 0.0],
+                            "z1_penalty": ["\(win.z1)": 0.0]
+                        ]
+                        if let pData = try? JSONSerialization.data(withJSONObject: profObj, options: [.prettyPrinted, .sortedKeys]) {
+                            try await fleet.uploadDeltaAcousticProfile(jsonData: pData)
+                        }
+                        try await fleet.applyDeltaPolicy(z0Max: z0Cap, z1Auto: true, z1Fixed: 75)
+                        pausedHosts.remove("delta")
+                        log("🧪 KEPT Delta winner z0=\(win.z0)% z1=\(win.z1)% (score \(String(format: "%.1f → %.1f", baseFull.score, win.score)))")
+                    } else {
+                        await restorePausedHosts()
+                    }
+                } catch {
+                    log("🧪 Delta experiment error: \(error.localizedDescription)")
+                    await restorePausedHosts()
+                }
+            }
+
+            // --- Part 2: Alpha + Beta CaseSpread & Detune Micro-Experiments ---
+            let activeCpu = [alphaReady ? "alpha" : nil, betaReady ? "beta" : nil].compactMap { $0 }
+            if !activeCpu.isEmpty && !Task.isCancelled {
+                let aFp = alphaFingerprint ?? defaultAlphaFingerprint()
+                let bFp = betaFingerprint ?? defaultBetaFingerprint()
+                let bgHz = currentStaticBackgroundHz()
+                let curA = max(60, min(98, alphaState.cpuDuty > 35 ? alphaState.cpuDuty : 84))
+                let curB = max(48, min(95, betaState.cpuDuty > 35 ? betaState.cpuDuty : 64))
+                let aTctl = alphaState.tctl ?? 85.0
+                let bTctl = betaState.tctl ?? 85.0
+                let minSafeA = aTctl >= 88.0 ? 84 : (aTctl >= 84.0 ? 76 : 66)
+                let minSafeB = bTctl >= 88.0 ? 72 : (bTctl >= 84.0 ? 60 : 52)
+                let baseAbWh = AcousticEngine.computeWarbleHunterScore(snapshot: baseSnap, mode: .alphaBetaHF)
+
+                let topH = AcousticOptimizer.suggestTopChords(
+                    alpha: aFp, beta: bFp,
+                    alphaMinPwm: minSafeA, alphaMaxPwm: 96,
+                    betaMinPwm: minSafeB, betaMaxPwm: 88,
+                    maxCandidates: 2
+                )
+                let altB = max(minSafeB, min(88, curB >= 68 ? curB - 5 : curB + 5))
+                var cpuTrials: [(pa: Int, pb: Int, spread: Bool, hyp: String)] = [
+                    (curA, curB, true, "Stagger α/β case fans (0/+3/+6/+9) off 100% unison"),
+                    (curA, altB, true, "Detune β CPU → \(altB)% + CaseSpread vs HF/2x-4x clash")
+                ]
+                if let top = topH.first, !(top.alphaPwm == curA && top.betaPwm == altB) {
+                    cpuTrials.append((top.alphaPwm, top.betaPwm, true, "Test \(top.ratioLabel) chord α=\(top.alphaPwm)% β=\(top.betaPwm)% + CaseSpread"))
+                }
+
+                var pausedOk = true
+                for h in activeCpu {
+                    do {
+                        pausedHosts.insert(h)
+                        try await fleet.pauseDaemonForControl(h)
+                    } catch {
+                        log("🧪 α+β pause error on \(h): \(error.localizedDescription)")
+                        pausedOk = false
+                    }
+                }
+                if pausedOk {
+                    struct AbTrialRes {
+                        let pa: Int
+                        let pb: Int
+                        let spread: Bool
+                        let score: Double
+                        let snap: AcousticSnapshot
+                        let rpmA: Double
+                        let rpmB: Double
+                        let hyp: String
+                    }
+                    var abResults: [AbTrialRes] = []
+                    for (idx, tr) in cpuTrials.enumerated() {
+                        if Task.isCancelled { break }
+                        busyLabel = "🧪 Exp α+β \(idx + 1)/\(cpuTrials.count): α=\(tr.pa)% β=\(tr.pb)%"
+                        if activeCpu.contains("alpha"), let tc = await fleet.readTctlOnly("alpha"), tc >= 92.0 && tr.pa < 94 {
+                            appendExperimentRecord(ExperimentRecord(
+                                phase: "Optimize", hypothesis: tr.hyp, target: "α+β",
+                                setting: "α=\(tr.pa)% β=\(tr.pb)%", beforeScore: baseAbWh.score, afterScore: baseAbWh.score,
+                                deltaDba: 0, deltaSwingDb: 0, deltaHfWhine: 0, verdict: "THERMAL_SKIP"
+                            ))
+                            continue
+                        }
+                        if activeCpu.contains("beta"), let tc = await fleet.readTctlOnly("beta"), tc >= 92.0 && tr.pb < 94 {
+                            appendExperimentRecord(ExperimentRecord(
+                                phase: "Optimize", hypothesis: tr.hyp, target: "α+β",
+                                setting: "α=\(tr.pa)% β=\(tr.pb)%", beforeScore: baseAbWh.score, afterScore: baseAbWh.score,
+                                deltaDba: 0, deltaSwingDb: 0, deltaHfWhine: 0, verdict: "THERMAL_SKIP"
+                            ))
+                            continue
+                        }
+                        let baseCase = max(60, min(91, (max(alphaState.caseDuty, betaState.caseDuty) > 40 ? max(alphaState.caseDuty, betaState.caseDuty) : 90) - 9))
+                        let cMap: [Int: Int]? = tr.spread ? [0: baseCase, 1: min(100, baseCase + 3), 2: min(100, baseCase + 6), 4: min(100, baseCase + 9)] : nil
+                        var rA = AcousticEngine.interpolateTable(aFp.pwmToRpm, x: Double(tr.pa))
+                        var rB = AcousticEngine.interpolateTable(bFp.pwmToRpm, x: Double(tr.pb))
+                        if activeCpu.contains("alpha") {
+                            if let tA = try? await fleet.setHostFanDuties("alpha", cpuDuty: tr.pa, caseDuties: cMap), let sr = tA.sysFan3 { rA = sr }
+                        }
+                        if activeCpu.contains("beta") {
+                            if let tB = try? await fleet.setHostFanDuties("beta", cpuDuty: tr.pb, caseDuties: cMap), let sr = tB.sysFan3 { rB = sr }
+                        }
+                        try? await Task.sleep(nanoseconds: 3_500_000_000)
+                        let s = mic.latestSamples(seconds: 3.5)
+                        guard s.count >= 48_000 else { continue }
+                        let hints = buildExtraFanHints(alphaRpm: rA, betaRpm: rB)
+                        let snap = await Task.detached(priority: .userInitiated) {
+                            engine.analyze(samples: s, sampleRate: 48_000.0, alphaRpmHint: rA, betaRpmHint: rB, extraFanHints: hints)
+                        }.value
+                        let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .alphaBetaHF)
+                        let swingDrop = baseSwing - max(snap.beatSwingDb, snap.narrowbandSwingDb)
+                        bestOverallSwingDrop = max(bestOverallSwingDrop, swingDrop)
+                        abResults.append(AbTrialRes(pa: tr.pa, pb: tr.pb, spread: tr.spread, score: wh.score, snap: snap, rpmA: rA, rpmB: rB, hyp: tr.hyp))
+                        log(String(format: "🧪 α+β Exp α=%d%% β=%d%%: score %.1f→%.1f | Δ%.1f dBA | ΔHF %.0f",
+                                   tr.pa, tr.pb, baseAbWh.score, wh.score, snap.splDba - baseSnap.splDba, snap.hfWhineScore - baseSnap.hfWhineScore))
+                    }
+                    let bestAb = abResults.min(by: { $0.score < $1.score })
+                    let keepAb = (bestAb != nil) && (bestAb!.score < baseAbWh.score - 1.0)
+                    for r in abResults {
+                        let isWin = keepAb && r.pa == bestAb?.pa && r.pb == bestAb?.pb
+                        appendExperimentRecord(ExperimentRecord(
+                            phase: "Optimize",
+                            hypothesis: r.hyp,
+                            target: "α+β",
+                            setting: "α=\(r.pa)% β=\(r.pb)%\(r.spread ? " Spread" : "")",
+                            beforeScore: baseAbWh.score,
+                            afterScore: r.score,
+                            deltaDba: r.snap.splDba - baseSnap.splDba,
+                            deltaSwingDb: max(r.snap.beatSwingDb, r.snap.narrowbandSwingDb) - baseSwing,
+                            deltaHfWhine: r.snap.hfWhineScore - baseSnap.hfWhineScore,
+                            verdict: isWin ? "KEPT" : "REVERTED"
+                        ))
+                    }
+                    if keepAb, let win = bestAb {
+                        let winCand = ChordCandidate(
+                            alphaPwm: win.pa, betaPwm: win.pb,
+                            alphaEstRpm: win.rpmA, betaEstRpm: win.rpmB,
+                            ratioLabel: String(format: "%.2f", min(win.rpmA, win.rpmB) / max(win.rpmA, win.rpmB, 1.0)),
+                            predictedCost: win.score, predictedDissonance: win.snap.hfWhineScore, predictedBeatHz: win.snap.dominantBeatHz,
+                            measuredDba: win.snap.splDba, measuredDissonance: win.snap.hfWhineScore, measuredBeatHz: win.snap.dominantBeatHz,
+                            measuredSwingDb: max(win.snap.beatSwingDb, win.snap.narrowbandSwingDb), measuredCost: win.score,
+                            note: "Experiment KEPT"
+                        )
+                        let curves = AcousticOptimizer.synthesizeScalingCurves(
+                            alpha: aFp, beta: bFp, staticBgHz: bgHz, liveWinner: winCand,
+                            currentAlphaTctl: alphaState.tctl, currentBetaTctl: betaState.tctl
+                        )
+                        self.synthesizedCurves = curves
+                        do {
+                            if activeCpu.contains("alpha") {
+                                try await fleet.applyConfig(
+                                    host: "alpha", rpmTable: alphaFingerprint?.pwmToRpm,
+                                    harmonicRatios: curves.harmonicRatios, cpuCurve: curves.alphaCurve,
+                                    avoidRpmBands: curves.avoidRpmBandsAlpha, caseCurve: curves.caseCurve,
+                                    emergencyC: curves.alphaEmergencyC, caseSpreadOffsets: "0,3,6,9", syncDaemon: true
+                                )
+                                pausedHosts.remove("alpha")
+                            }
+                            if activeCpu.contains("beta") {
+                                try await fleet.applyConfig(
+                                    host: "beta", rpmTable: betaFingerprint?.pwmToRpm,
+                                    harmonicRatios: curves.harmonicRatios, cpuCurve: curves.betaCurve,
+                                    avoidRpmBands: curves.avoidRpmBandsBeta, caseCurve: curves.caseCurve,
+                                    caseSpreadOffsets: "0,3,6,9", syncDaemon: true
+                                )
+                                pausedHosts.remove("beta")
+                            }
+                            log("🧪 KEPT α+β curves + CaseSpread(0,3,6,9) + v3 daemon")
+                        } catch {
+                            log("🧪 α+β apply failed: \(error.localizedDescription)")
+                        }
+                    }
+                }
+                await restorePausedHosts()
+            }
+
+            // --- Part 3: Unmovable / Read-Only Hardware Causal Attribution ---
+            if let inter = baseSnap.dominantInterference, bestOverallSwingDrop < 2.0 {
+                let sText = "\(inter.source1) \(inter.source2)"
+                if sText.contains("Zeta") || sText.contains("PSU") {
+                    appendExperimentRecord(ExperimentRecord(
+                        phase: "Causal Probe",
+                        hypothesis: String(format: "%.2f Hz beat (%.1f dB @ %.0fHz) tracks %@", inter.beatHz, inter.swingDb, inter.carrierHz, sText.trimmingCharacters(in: .whitespaces)),
+                        target: sText.contains("Zeta") ? "Zeta (RO)" : "PSU (Fixed)",
+                        setting: "Not movable by α/β/δ sweeps",
+                        beforeScore: baseFull.score,
+                        afterScore: baseFull.score,
+                        deltaDba: 0,
+                        deltaSwingDb: 0,
+                        deltaHfWhine: 0,
+                        verdict: "UNMOVABLE"
+                    ))
+                }
+            }
+
+            await restorePausedHosts()
+            experimentCycleCount += 1
+            if anyDeltaMoved { recomputeDeltaTTCandidates() }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await refreshFleet(checkDuo: true, includeDeltaZeta: true)
+            let postS = mic.latestSamples(seconds: 4.0)
+            if postS.count >= 48_000 {
+                let postHints = buildExtraFanHints()
+                let aR = alphaState.cpuRpm
+                let bR = betaState.cpuRpm
+                let postSnap = await Task.detached(priority: .userInitiated) {
+                    engine.analyze(samples: postS, sampleRate: 48_000.0, alphaRpmHint: aR, betaRpmHint: bR, extraFanHints: postHints)
+                }.value
+                self.snapshot = postSnap
+                self.roomDiagnosis = AcousticEngine.diagnoseRoomClashes(snapshot: postSnap)
+                let postFull = AcousticEngine.computeWarbleHunterScore(snapshot: postSnap, mode: .fullSpectrum)
+                log(String(format: "🧪 Cycle #%d done: FullScore %.1f→%.1f | %.1f→%.1f dBA | HF %.0f→%.0f",
+                           experimentCycleCount, baseFull.score, postFull.score,
+                           baseSnap.splDba, postSnap.splDba,
+                           baseSnap.hfWhineScore, postSnap.hfWhineScore))
+            }
         }
     }
 
@@ -1893,8 +2764,8 @@ struct ContentView: View {
                     .font(.title2)
                     .foregroundColor(.cyan)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("FanSymphony v1.0").font(.headline).bold()
-                    Text("Harmonic Acoustic Server Fan Coordinator").font(.caption).foregroundColor(.secondary)
+                    Text("FanSymphony v2.0").font(.headline).bold()
+                    Text("Full-Spectrum Acoustic Hunter & Fleet Coordinator").font(.caption).foregroundColor(.secondary)
                 }
             }
 
@@ -1915,9 +2786,11 @@ struct ContentView: View {
             .onChange(of: model.target) { _, newTarget in
                 if newTarget == .deltaTT || newTarget == .delta {
                     model.chordTabIsDeltaTT = true
+                    if model.rightTabMode != 2 { model.rightTabMode = 1 }
                     model.recomputeDeltaTTCandidates()
                 } else if newTarget == .both || newTarget == .alpha || newTarget == .beta {
                     model.chordTabIsDeltaTT = false
+                    if model.rightTabMode != 2 { model.rightTabMode = 0 }
                 }
             }
 
@@ -1977,6 +2850,15 @@ struct ContentView: View {
                 accent: (s?.dissonanceScore ?? 0) > 45 ? .red : ((s?.dissonanceScore ?? 0) > 25 ? .yellow : .green)
             )
             kpiCard(
+                title: "HF WHINE / SMOOTH",
+                value: s.map { String(format: "%.0f / 100", $0.hfWhineScore) } ?? "--",
+                sub: s.map { snap in
+                    let hfTxt = snap.hfPeakHz.map { String(format: "Peak %.0fHz", $0) } ?? "No HF spikes"
+                    return String(format: "%@ • Flat %.0f%%", hfTxt, snap.spectralFlatness * 100.0)
+                } ?? "--",
+                accent: (s?.hfWhineScore ?? 0) >= 42 ? .red : ((s?.hfWhineScore ?? 0) >= 24 ? .orange : .mint)
+            )
+            kpiCard(
                 title: "COMPOSITE COST",
                 value: s.map { String(format: "%.1f", $0.compositeCost) } ?? "--",
                 sub: model.lastStreamTime.map { "Synced \($0.formatted(date: .omitted, time: .standard))" } ?? (model.sshConnected ? "SSH Ready" : "Offline"),
@@ -2009,7 +2891,17 @@ struct ContentView: View {
                         Text("Split").tag(2)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: 195)
+
+                    Picker("Range", selection: $model.spectrumFullRange) {
+                        Text("2.5 kHz").tag(false)
+                        Text("8 kHz Full").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 145)
+                    .onChange(of: model.spectrumFullRange) { _, _ in
+                        model.waterfallHistory.removeAll()
+                    }
 
                     if let base = model.baselineSnapshot, let cur = model.snapshot {
                         let dSpl = cur.splDba - base.splDba
@@ -2038,17 +2930,19 @@ struct ContentView: View {
                     }
                 }
                 let guides = currentFanGuides()
+                let fMax = model.spectrumFullRange ? 8000.0 : 2500.0
+                let wfBins = (model.spectrumFullRange ? model.snapshot?.spectrumFullBinsHz : model.snapshot?.spectrumBinsHz) ?? []
                 if model.spectrumViewMode == 0 {
-                    SpectrumCanvas(snapshot: model.snapshot, baseline: model.baselineSnapshot, fanGuides: guides)
+                    SpectrumCanvas(snapshot: model.snapshot, baseline: model.baselineSnapshot, fanGuides: guides, fMax: fMax)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if model.spectrumViewMode == 1 {
-                    WaterfallCanvas(rows: model.waterfallHistory, binsHz: model.snapshot?.spectrumBinsHz ?? [], fanGuides: guides)
+                    WaterfallCanvas(rows: model.waterfallHistory, binsHz: wfBins, fanGuides: guides, fMax: fMax)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VStack(spacing: 4) {
-                        SpectrumCanvas(snapshot: model.snapshot, baseline: model.baselineSnapshot, fanGuides: guides)
+                        SpectrumCanvas(snapshot: model.snapshot, baseline: model.baselineSnapshot, fanGuides: guides, fMax: fMax)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        WaterfallCanvas(rows: model.waterfallHistory, binsHz: model.snapshot?.spectrumBinsHz ?? [], fanGuides: guides)
+                        WaterfallCanvas(rows: model.waterfallHistory, binsHz: wfBins, fanGuides: guides, fMax: fMax)
                             .frame(height: 120)
                     }
                 }
@@ -2061,7 +2955,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Picker("BeatMode", selection: $model.beatViewMode) {
-                            Text("5-Band Warble Radar").tag(0)
+                            Text("7-Band Warble Radar").tag(0)
                             Text("Beat Graph").tag(1)
                         }
                         .pickerStyle(.segmented)
@@ -2074,19 +2968,19 @@ struct ContentView: View {
                     }
                     if model.beatViewMode == 0 {
                         ScrollView {
-                            VStack(spacing: 5) {
+                            VStack(spacing: 3) {
                                 ForEach(model.snapshot?.warbleBands ?? []) { wb in
                                     let hotColor: Color = wb.swingDb >= 10.0 ? .red : (wb.swingDb >= 5.5 ? .orange : .green)
                                     let isSolo = (model.soloingBandLabel == wb.label)
-                                    HStack(spacing: 6) {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(wb.label).font(.caption2).bold().lineLimit(1)
-                                            Text(String(format: "%.2f Hz • mod %.0f%% • %.0f Hz (%@)", wb.warbleHz, wb.modDepthPct, wb.carrierHz, AcousticEngine.musicalNote(forHz: wb.carrierHz)))
-                                                .font(.system(size: 9.5, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
+                                    HStack(spacing: 5) {
+                                        VStack(alignment: .leading, spacing: 0.5) {
+                                            Text(wb.label).font(.system(size: 10.5, weight: .bold)).lineLimit(1)
+                                            Text(String(format: "%.2fHz • %2.0f%% • %.0fHz (%@)", wb.warbleHz, wb.modDepthPct, wb.carrierHz, AcousticEngine.musicalNote(forHz: wb.carrierHz)))
+                                                .font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
                                         }
                                         Spacer(minLength: 4)
                                         Text(String(format: "%.1fdB", wb.swingDb))
-                                            .font(.system(size: 10.5, design: .monospaced).bold())
+                                            .font(.system(size: 10, design: .monospaced).bold())
                                             .foregroundColor(hotColor)
                                         Button(isSolo ? "■" : "🔊") {
                                             model.soloBand(label: wb.label, lowHz: wb.lowHz, highHz: wb.highHz)
@@ -2095,9 +2989,9 @@ struct ContentView: View {
                                         .tint(isSolo ? .red : .cyan)
                                         .disabled(!model.micActive)
                                     }
-                                    .padding(.horizontal, 6).padding(.vertical, 4)
+                                    .padding(.horizontal, 6).padding(.vertical, 2.5)
                                     .background(hotColor.opacity(0.11))
-                                    .cornerRadius(6)
+                                    .cornerRadius(5)
                                 }
                             }
                         }
@@ -2115,7 +3009,7 @@ struct ContentView: View {
                         .font(.subheadline).bold()
                     ScrollView {
                         VStack(alignment: .leading, spacing: 4) {
-                            ForEach(model.snapshot?.topPeaks.prefix(8) ?? []) { pk in
+                            ForEach(model.snapshot?.topPeaks.prefix(12) ?? []) { pk in
                                 let note = AcousticEngine.musicalNote(forHz: pk.freqHz)
                                 let soloKey = String(format: "%.0fHz", pk.freqHz)
                                 let isSolo = (model.soloingBandLabel == soloKey)
@@ -2139,7 +3033,7 @@ struct ContentView: View {
                                         .truncationMode(.tail)
                                         .frame(width: 84, alignment: .trailing)
                                     Button(isSolo ? "■" : "🔊") {
-                                        model.soloBand(label: soloKey, lowHz: max(40.0, pk.freqHz - 22.0), highHz: min(2800.0, pk.freqHz + 22.0))
+                                        model.soloBand(label: soloKey, lowHz: max(40.0, pk.freqHz - 22.0), highHz: min(8500.0, pk.freqHz + 22.0))
                                     }
                                     .buttonStyle(.bordered).controlSize(.mini)
                                     .tint(isSolo ? .red : .secondary)
@@ -2153,7 +3047,7 @@ struct ContentView: View {
                 .background(Color(white: 0.11))
                 .cornerRadius(10)
             }
-            .frame(height: 235)
+            .frame(height: 278)
         }
     }
 
@@ -2161,9 +3055,15 @@ struct ContentView: View {
         var out: [(Double, String, Color)] = []
         if let rA = model.alphaState.cpuRpm, rA > 500 {
             out.append((rA * 7.0 / 60.0, "αCPU", .cyan))
+            if model.spectrumFullRange {
+                out.append((rA * 14.0 / 60.0, "α2×", .cyan.opacity(0.75)))
+            }
         }
         if let rB = model.betaState.cpuRpm, rB > 500 {
             out.append((rB * 7.0 / 60.0, "βCPU", .green))
+            if model.spectrumFullRange {
+                out.append((rB * 14.0 / 60.0, "β2×", .green.opacity(0.75)))
+            }
         }
         if let f3 = model.deltaState.caseFanRpms["FAN3"], f3 > 400 {
             out.append((f3 * 7.0 / 60.0, "ΔF3", .orange))
@@ -2173,6 +3073,14 @@ struct ContentView: View {
         }
         for (idx, bh) in model.deltaState.blackholeRpms.enumerated() where bh > 400 {
             out.append((bh * 11.0 / 60.0, "BH\(idx)", .purple))
+            if model.spectrumFullRange {
+                out.append((bh * 22.0 / 60.0, "BH\(idx)2×", .purple.opacity(0.75)))
+            }
+        }
+        if model.spectrumFullRange {
+            for (idx, zr) in model.zetaState.gpuFanRpms.enumerated() where zr > 400 {
+                out.append((zr * 15.0 / 60.0, "ζG\(idx)", .pink.opacity(0.8)))
+            }
         }
         return out
     }
@@ -2223,11 +3131,36 @@ struct ContentView: View {
                         .lineLimit(2)
                 }
 
+                if let diag = model.roomDiagnosis {
+                    let diagColor: Color = diag.severity == "alert" ? .red : (diag.severity == "watch" ? .orange : .mint)
+                    HStack(spacing: 6) {
+                        Circle().fill(diagColor).frame(width: 7, height: 7)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(diag.headline).font(.caption2).bold().foregroundColor(diagColor).lineLimit(1)
+                            Text(diag.detail).font(.system(size: 9.5, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(diagColor.opacity(0.12))
+                    .cornerRadius(6)
+                }
+
                 HStack(spacing: 8) {
                     let isDeltaOnly = (model.target == .deltaTT || model.target == .delta)
-                    Button(action: { model.autoTuneOneClick() }) {
-                        Label(isDeltaOnly ? "✨ Optimize Delta ↔ TT" : "✨ Auto-Tune Fans",
-                              systemImage: "wand.and.stars")
+                    let isCpuTarget = (model.target == .both || model.target == .alpha || model.target == .beta)
+                    let primaryLabel = isDeltaOnly ? "✨ Hunt Delta ↔ TT" : (isCpuTarget ? "✨ Hunt α+β Warble & HF" : "✨ Full-Fleet Hunt (α+β+δ)")
+                    Button(action: {
+                        if isDeltaOnly {
+                            model.runDeltaWarbleHunter()
+                        } else if isCpuTarget {
+                            model.runAlphaBetaWarbleHunter()
+                        } else {
+                            model.runFullFleetHuntAndCalibrate()
+                        }
+                    }) {
+                        Label(primaryLabel, systemImage: "wand.and.stars")
                             .font(.subheadline.bold())
                             .frame(maxWidth: .infinity)
                     }
@@ -2235,13 +3168,6 @@ struct ContentView: View {
                     .controlSize(.large)
                     .tint(isDeltaOnly ? .orange : .mint)
                     .disabled(model.isBusy || model.target == .listenOnly)
-
-                    if model.target == .all && !model.isBusy {
-                        Button("Delta ↔ TT") { model.runDeltaTTOptimizer() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .controlSize(.large)
-                    }
 
                     if model.isBusy {
                         Button("Abort & Restore") { model.cancelActiveOperation() }
@@ -2252,14 +3178,54 @@ struct ContentView: View {
                 }
 
                 if !model.isBusy {
-                    Button(action: { model.runDeltaWarbleHunter() }) {
-                        Label("🎯 Hunt Delta Warble (1% Mic Sweep → Save 24/7)", systemImage: "scope")
-                            .font(.caption.bold())
-                            .frame(maxWidth: .infinity)
+                    HStack(spacing: 6) {
+                        Button(action: { model.runActiveExperimentCycle() }) {
+                            Label("🧪 Run Experiments", systemImage: "flask.fill")
+                                .font(.caption.bold())
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                        .controlSize(.small)
+                        .disabled(model.target == .listenOnly)
+
+                        Button(action: { model.runAlphaBetaWarbleHunter() }) {
+                            Label("🎯 α+β HF", systemImage: "waveform.and.magnifyingglass")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.cyan)
+                        .controlSize(.small)
+                        .disabled(model.target == .listenOnly || model.target == .delta || model.target == .deltaTT)
+
+                        Button(action: { model.runDeltaWarbleHunter() }) {
+                            Label("🎯 Delta", systemImage: "scope")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.yellow)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.yellow)
-                    .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    Toggle("Auto-Experiment", isOn: $model.continuousExperiments)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .font(.caption2)
+                        .tint(.purple)
+                    Toggle("Watch", isOn: $model.autoHuntWatch)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .font(.caption2)
+                    if model.autoHuntWatch && !model.continuousExperiments {
+                        Toggle("Nudge", isOn: $model.autoHuntAutoNudge)
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .font(.caption2)
+                            .tint(.orange)
+                    }
+                    Spacer()
                 }
 
                 DisclosureGroup("Advanced & Manual Controls", isExpanded: $model.showAdvanced) {
@@ -2341,18 +3307,32 @@ struct ContentView: View {
             .background(Color(white: 0.12))
             .cornerRadius(10)
 
-            // Ranked candidate chords + Synthesized 7-rung scaling curves OR Delta ↔ TT Harmonic Chords
+            // Ranked candidate chords + Synthesized 7-rung scaling curves OR Delta ↔ TT Harmonic Chords OR Experiments
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Picker("Mode", selection: $model.chordTabIsDeltaTT) {
-                        Text("α+β Chords").tag(false)
-                        Text("Delta ↔ TT").tag(true)
+                    Picker("Mode", selection: $model.rightTabMode) {
+                        Text("α+β Chords").tag(0)
+                        Text("Delta ↔ TT").tag(1)
+                        Text("🧪 Experiments (\(model.experimentLog.count))").tag(2)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 190)
+                    .frame(width: 265)
+                    .onChange(of: model.rightTabMode) { _, newMode in
+                        if newMode == 0 { model.chordTabIsDeltaTT = false }
+                        else if newMode == 1 { model.chordTabIsDeltaTT = true }
+                    }
+                    .onChange(of: model.chordTabIsDeltaTT) { _, isDelta in
+                        if model.rightTabMode != 2 {
+                            model.rightTabMode = isDelta ? 1 : 0
+                        }
+                    }
 
                     Spacer()
-                    if model.chordTabIsDeltaTT {
+                    if model.rightTabMode == 2 {
+                        Button("Clear") { model.clearExperimentLog() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                            .disabled(model.experimentLog.isEmpty)
+                    } else if model.rightTabMode == 1 {
                         Button("Recompute") { model.recomputeDeltaTTCandidates() }
                             .buttonStyle(.bordered).controlSize(.small)
                             .disabled(model.isBusy)
@@ -2371,7 +3351,44 @@ struct ContentView: View {
                         .disabled(model.isBusy || model.target == .listenOnly || model.target == .delta || model.target == .deltaTT)
                     }
                 }
-                if model.chordTabIsDeltaTT {
+                if model.rightTabMode == 2 {
+                    if model.experimentLog.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("No active experiments yet.")
+                                .font(.caption).bold()
+                            Text("Click 🧪 Run Experiments (or flip Auto-Experiment ON) to test 1% Delta nudges, α/β CaseSpread, and Beta detunes with automatic Keep/Revert and causal source attribution.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(8)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 4) {
+                                ForEach(model.experimentLog) { rec in
+                                    let vColor: Color = rec.verdict == "KEPT" ? .green : (rec.verdict == "UNMOVABLE" ? .orange : (rec.verdict == "THERMAL_SKIP" ? .red : .secondary))
+                                    HStack(spacing: 6) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(rec.hypothesis).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+                                            Text(String(format: "%@ • %@ • %.1f→%.1f • Δ%.1fdBA • ΔHF %.0f",
+                                                        rec.target, rec.setting, rec.beforeScore, rec.afterScore, rec.deltaDba, rec.deltaHfWhine))
+                                                .font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
+                                        }
+                                        Spacer(minLength: 4)
+                                        Text(rec.verdict)
+                                            .font(.system(size: 8.5, weight: .bold))
+                                            .padding(.horizontal, 5).padding(.vertical, 2)
+                                            .background(vColor.opacity(0.20))
+                                            .foregroundColor(vColor)
+                                            .cornerRadius(4)
+                                    }
+                                    .padding(5)
+                                    .background(Color(white: 0.16))
+                                    .cornerRadius(6)
+                                }
+                            }
+                        }
+                    }
+                } else if model.rightTabMode == 1 {
                     if let st = model.liveDeltaTTStatus {
                         HStack {
                             Text("Live TT-Diss: \(Int(round(st.ttDiss))) • Case: \(Int(round(st.internalDiss)))")
@@ -2695,6 +3712,7 @@ struct SpectrumCanvas: View {
     let snapshot: AcousticSnapshot?
     let baseline: AcousticSnapshot?
     let fanGuides: [(hz: Double, label: String, color: Color)]
+    var fMax: Double = 8000.0
 
     var body: some View {
         Canvas { ctx, size in
@@ -2703,46 +3721,65 @@ struct SpectrumCanvas: View {
             let minDb: Double = -95.0
             let maxDb: Double = -25.0
             let fMin: Double = 50.0
-            let fMax: Double = 2500.0
+            let isFull = fMax > 3000.0
 
             // Grid lines
-            for fGrid in [100.0, 250.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0] {
+            let grids = isFull
+                ? [100.0, 500.0, 1000.0, 2000.0, 3500.0, 5000.0, 6500.0, 8000.0]
+                : [100.0, 250.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0]
+            for fGrid in grids where fGrid <= fMax {
                 let x = CGFloat((fGrid - fMin) / (fMax - fMin)) * w
                 var p = Path()
                 p.move(to: CGPoint(x: x, y: 0))
                 p.addLine(to: CGPoint(x: x, y: h - 18))
                 ctx.stroke(p, with: .color(.white.opacity(0.08)), lineWidth: 1)
-                ctx.draw(Text("\(Int(fGrid))").font(.system(size: 9)).foregroundColor(.gray),
-                         at: CGPoint(x: x, y: h - 9))
+                let lbl = fGrid >= 1000.0 && isFull ? String(format: "%.1fk", fGrid / 1000.0).replacingOccurrences(of: ".0k", with: "k") : "\(Int(fGrid))"
+                ctx.draw(Text(lbl).font(.system(size: 9)).foregroundColor(.gray),
+                         at: CGPoint(x: min(w - 14, max(12, x)), y: h - 9))
             }
 
-            // Live fan frequency markers
-            for g in fanGuides where g.hz >= fMin && g.hz <= fMax {
+            // Live fan frequency markers (staggered across 2 y-lanes when clustered within 46 px)
+            let sortedGuides = fanGuides.filter { $0.hz >= fMin && $0.hz <= fMax }.sorted { $0.hz < $1.hz }
+            var lastGuideX: CGFloat = -999.0
+            var guideLane = 0
+            for g in sortedGuides {
                 let x = CGFloat((g.hz - fMin) / (fMax - fMin)) * w
+                if abs(x - lastGuideX) < 46.0 {
+                    guideLane = (guideLane + 1) % 2
+                } else {
+                    guideLane = 0
+                }
+                lastGuideX = x
+                let yLbl: CGFloat = guideLane == 0 ? 6.0 : 16.0
                 var gp = Path()
-                gp.move(to: CGPoint(x: x, y: 12))
+                gp.move(to: CGPoint(x: x, y: yLbl + 6.0))
                 gp.addLine(to: CGPoint(x: x, y: h - 22))
                 ctx.stroke(gp, with: .color(g.color.opacity(0.32)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                ctx.draw(Text(g.label).font(.system(size: 8, weight: .bold)).foregroundColor(g.color.opacity(0.8)),
-                         at: CGPoint(x: min(w - 18, max(18, x)), y: 6))
+                ctx.draw(Text(g.label).font(.system(size: 8, weight: .bold)).foregroundColor(g.color.opacity(0.85)),
+                         at: CGPoint(x: min(w - 18, max(18, x)), y: yLbl))
             }
 
             // Ghost A/B baseline curve (dashed yellow)
-            if let base = baseline, base.spectrumBinsHz.count > 2 {
-                var basePath = Path()
-                for i in 0..<base.spectrumBinsHz.count {
-                    let x = CGFloat((base.spectrumBinsHz[i] - fMin) / (fMax - fMin)) * w
-                    let normY = max(0.0, min(1.0, (base.spectrumBinsDba[i] - minDb) / (maxDb - minDb)))
-                    let y = CGFloat(1.0 - normY) * (h - 22)
-                    if i == 0 { basePath.move(to: CGPoint(x: x, y: y)) }
-                    else { basePath.addLine(to: CGPoint(x: x, y: y)) }
+            if let base = baseline {
+                let bHz = isFull && !base.spectrumFullBinsHz.isEmpty ? base.spectrumFullBinsHz : base.spectrumBinsHz
+                let bDb = isFull && !base.spectrumFullBinsDba.isEmpty ? base.spectrumFullBinsDba : base.spectrumBinsDba
+                if bHz.count > 2 {
+                    var basePath = Path()
+                    for i in 0..<bHz.count {
+                        let x = CGFloat((bHz[i] - fMin) / (fMax - fMin)) * w
+                        let normY = max(0.0, min(1.0, (bDb[i] - minDb) / (maxDb - minDb)))
+                        let y = CGFloat(1.0 - normY) * (h - 22)
+                        if i == 0 { basePath.move(to: CGPoint(x: x, y: y)) }
+                        else { basePath.addLine(to: CGPoint(x: x, y: y)) }
+                    }
+                    ctx.stroke(basePath, with: .color(.yellow.opacity(0.55)), style: StrokeStyle(lineWidth: 1.2, dash: [5, 3]))
                 }
-                ctx.stroke(basePath, with: .color(.yellow.opacity(0.55)), style: StrokeStyle(lineWidth: 1.2, dash: [5, 3]))
             }
 
-            guard let snap = snapshot, snap.spectrumBinsHz.count > 2 else { return }
-            let hz = snap.spectrumBinsHz
-            let db = snap.spectrumBinsDba
+            guard let snap = snapshot else { return }
+            let hz = isFull && !snap.spectrumFullBinsHz.isEmpty ? snap.spectrumFullBinsHz : snap.spectrumBinsHz
+            let db = isFull && !snap.spectrumFullBinsDba.isEmpty ? snap.spectrumFullBinsDba : snap.spectrumBinsDba
+            guard hz.count > 2 else { return }
             var linePath = Path()
             var fillPath = Path()
             for i in 0..<hz.count {
@@ -2767,7 +3804,7 @@ struct SpectrumCanvas: View {
             ctx.stroke(linePath, with: .color(.cyan), lineWidth: 1.5)
 
             // Peak callouts (staggered vertically when clustered within 72 px) with musical notes
-            let visiblePeaks = snap.topPeaks.prefix(6)
+            let visiblePeaks = snap.topPeaks.prefix(8)
                 .filter { $0.freqHz >= fMin && $0.freqHz <= fMax }
                 .map { pk -> (x: CGFloat, y: CGFloat, freq: Double) in
                     let x = CGFloat((pk.freqHz - fMin) / (fMax - fMin)) * w
@@ -2807,6 +3844,7 @@ struct WaterfallCanvas: View {
     let rows: [[Double]]
     let binsHz: [Double]
     let fanGuides: [(hz: Double, label: String, color: Color)]
+    var fMax: Double = 8000.0
 
     private static func thermalColor(norm t: Double) -> Color {
         let u = max(0.0, min(1.0, t))
@@ -2830,7 +3868,6 @@ struct WaterfallCanvas: View {
             let w = size.width
             let h = size.height
             let fMin: Double = 50.0
-            let fMax: Double = 2500.0
             let minDb: Double = -95.0
             let maxDb: Double = -32.0
 

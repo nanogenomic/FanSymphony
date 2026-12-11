@@ -68,6 +68,28 @@ public struct AcousticSnapshot: Codable {
     public let spectrumBinsDba: [Double]
     public let beatBinsHz: [Double]
     public let beatBinsDepthPct: [Double]
+    public let hfWhineScore: Double
+    public let hfPeakHz: Double?
+    public let hfPeakSnrDb: Double
+    public let spectralFlatness: Double
+    public let spectrumFullBinsHz: [Double]
+    public let spectrumFullBinsDba: [Double]
+}
+
+public enum WarbleHuntMode: String, Codable, CaseIterable {
+    case lowMid
+    case fullSpectrum
+    case alphaBetaHF
+}
+
+public struct RoomClashDiagnosis: Codable, Hashable {
+    public let severity: String
+    public let headline: String
+    public let detail: String
+    public let recommendedTarget: String
+    public let worstBand: String
+    public let worstSwingDb: Double
+    public let hfWhineScore: Double
 }
 
 public struct CalibrationStep: Codable, Hashable, Identifiable {
@@ -237,7 +259,13 @@ public final class AcousticEngine {
                 spectrumBinsHz: [],
                 spectrumBinsDba: [],
                 beatBinsHz: [],
-                beatBinsDepthPct: []
+                beatBinsDepthPct: [],
+                hfWhineScore: 0,
+                hfPeakHz: nil,
+                hfPeakSnrDb: 0,
+                spectralFlatness: 0,
+                spectrumFullBinsHz: [],
+                spectrumFullBinsDba: []
             )
         }
 
@@ -319,8 +347,8 @@ public final class AcousticEngine {
         // Calibrate SPL proxy relative to 0 dBFS (~94 dB pseudo-SPL floor shifted to readable dBA)
         let splDba = 20.0 * log10(max(sqrt(aLinSqSum), 1e-12))
 
-        // Local median floor (+/- 10 Hz window) for crisp tonal SNR detection in 40..3500 Hz
-        let maxBin = min(halfN - 2, Int(3600.0 / df))
+        // Local median floor (+/- 10 Hz window) for crisp tonal SNR detection in 40..8500 Hz
+        let maxBin = min(halfN - 2, Int(8500.0 / df))
         let minBin = max(2, Int(40.0 / df))
         let medRadius = max(3, Int(round(10.0 / df)))
         var snrArr = [Double](repeating: 0.0, count: maxBin + 2)
@@ -368,7 +396,7 @@ public final class AcousticEngine {
         }
         rawPeaks.sort { $0.dba > $1.dba }
 
-        let topPeaks: [TonalPeak] = rawPeaks.prefix(16).map { p in
+        let topPeaks: [TonalPeak] = rawPeaks.prefix(24).map { p in
             let (blades, rpm, hint) = Self.classifyPeak(
                 freqHz: p.freq,
                 alphaRpm: alphaRpmHint,
@@ -391,14 +419,14 @@ public final class AcousticEngine {
         }
 
         // 2. Multi-band Hilbert analytic-envelope beat analysis:
-        //    (a) Broadband A-weighted (50..4000 Hz)
+        //    (a) Broadband A-weighted (50..8000 Hz)
         //    (b) Narrowband around loudest peak + strongest beating doublet (0.3..26 Hz apart)
-        //    (c) Sub-bands across case/HDD, Mid-Low/TT, Mid BPF, Upper BPF so loud static tones never mask beats elsewhere!
+        //    (c) Sub-bands across case/HDD, Mid-Low/TT, Mid BPF, Upper BPF, High Harmonics, and HF Whine
         let broadBeat = computeBeatEnvelope(
             samples: x,
             sampleRate: sampleRate,
             bandLowHz: 50.0,
-            bandHighHz: 4000.0,
+            bandHighHz: 8000.0,
             aWeight: true,
             label: "Broadband"
         )
@@ -443,7 +471,9 @@ public final class AcousticEngine {
             (100.0, 320.0, "Case/HDD (100-320)"),
             (320.0, 650.0, "Mid-Low/TT (320-650)"),
             (650.0, 1050.0, "Mid BPF (650-1050)"),
-            (1050.0, 2000.0, "Upper BPF (1050-2000)")
+            (1050.0, 2000.0, "Upper BPF (1050-2000)"),
+            (2000.0, 3800.0, "High Harmonics (2.0-3.8k)"),
+            (3800.0, 8000.0, "HF Whine (3.8-8.0k)")
         ]
         for (lo, hi, lbl) in rackBands {
             let res = computeBeatEnvelope(samples: x, sampleRate: sampleRate, bandLowHz: lo, bandHighHz: hi, aWeight: false, label: lbl)
@@ -531,13 +561,15 @@ public final class AcousticEngine {
             )
         }
 
-        // 3. Dedicated 5-Band Warble Radar (0.3..12 Hz slow warble per rack frequency range)
+        // 3. Dedicated 7-Band Warble Radar (0.3..12 Hz slow warble across full 90..8000 Hz spectrum)
         let warbleDefs: [(Double, Double, String)] = [
             (90.0, 180.0, "Low Case (90-180)"),
             (180.0, 320.0, "Mid Case (180-320)"),
             (320.0, 520.0, "TT / Upper (320-520)"),
             (520.0, 900.0, "Harmonics (520-900)"),
-            (900.0, 1800.0, "CPU / PSU (900-1800)")
+            (900.0, 1800.0, "CPU / PSU (900-1800)"),
+            (1800.0, 3600.0, "2x-3x BPF / GPU (1.8-3.6k)"),
+            (3600.0, 8000.0, "HF Whine / 4x+ (3.6-8.0k)")
         ]
         var warbleBands: [WarbleBandMetric] = []
         for (wLo, wHi, wLbl) in warbleDefs {
@@ -579,8 +611,45 @@ public final class AcousticEngine {
             splDba: splDba
         )
 
-        // Downsampled UI spectrum bins (50..2500 Hz -> ~420 points keeping bin max)
+        // Downsampled UI spectrum bins: 50..2500 Hz (~420 pts) + full 50..8000 Hz (~520 pts)
         let (specHz, specDba) = Self.downsampleSpectrum(dbaArr: dbaArr, df: df, fMin: 50.0, fMax: 2500.0, targetBins: 420)
+        let (specFullHz, specFullDba) = Self.downsampleSpectrum(dbaArr: dbaArr, df: df, fMin: 50.0, fMax: 8000.0, targetBins: 520)
+
+        // 5. High-frequency tonal whine (1800..8500 Hz) & broadband spectral flatness (150..8000 Hz)
+        let hfPeaks = topPeaks.filter { $0.freqHz >= 1800.0 && $0.freqHz <= 8500.0 }
+        let loudestHf = hfPeaks.max { $0.levelDba < $1.levelDba }
+        let maxHfWarbleSwing = warbleBands
+            .filter { $0.lowHz >= 1800.0 && $0.modDepthPct >= 6.0 }
+            .map { $0.swingDb }
+            .max() ?? 0.0
+        var hfRaw = 0.0
+        for pk in hfPeaks where pk.snrDb >= 10.5 {
+            let prom = max(0.0, pk.snrDb - 10.0)
+            let aud = Self.audibilityWeight(levelDba: pk.levelDba)
+            hfRaw += prom * aud
+        }
+        hfRaw += 0.9 * maxHfWarbleSwing
+        let hfWhineScore = 100.0 * (1.0 - exp(-max(0.0, hfRaw) / 14.0))
+
+        let flatK0 = max(1, Int(ceil(150.0 / df)))
+        let flatK1 = min(halfN - 1, Int(floor(8000.0 / df)))
+        let spectralFlatness: Double
+        if flatK1 > flatK0 + 8 {
+            var sumLog = 0.0
+            var sumLin = 0.0
+            var nBins = 0
+            for k in flatK0...flatK1 {
+                let p = max(1e-14, pow(10.0, dbaArr[k] / 10.0))
+                sumLog += log(p)
+                sumLin += p
+                nBins += 1
+            }
+            let geom = exp(sumLog / Double(nBins))
+            let arith = sumLin / Double(nBins)
+            spectralFlatness = max(0.0, min(1.0, geom / max(arith, 1e-14)))
+        } else {
+            spectralFlatness = 0.0
+        }
 
         let cost = 0.40 * max(0.0, splDba + 90.0) + 0.35 * dissonance + 0.25 * min(100.0, domSwing * 4.0)
 
@@ -606,7 +675,13 @@ public final class AcousticEngine {
             spectrumBinsHz: specHz,
             spectrumBinsDba: specDba,
             beatBinsHz: (useNarrow ? narrowBeat.binsHz : broadBeat.binsHz),
-            beatBinsDepthPct: (useNarrow ? narrowBeat.binsPct : broadBeat.binsPct)
+            beatBinsDepthPct: (useNarrow ? narrowBeat.binsPct : broadBeat.binsPct),
+            hfWhineScore: hfWhineScore,
+            hfPeakHz: loudestHf?.freqHz,
+            hfPeakSnrDb: loudestHf?.snrDb ?? 0.0,
+            spectralFlatness: spectralFlatness,
+            spectrumFullBinsHz: specFullHz,
+            spectrumFullBinsDba: specFullDba
         )
     }
 
@@ -847,16 +922,15 @@ public final class AcousticEngine {
                 let baseMin = h.toleranceHz ?? (isDeltaCase ? 14.0 : 12.0)
                 let baseRatio = h.toleranceRatio ?? (isDeltaCase ? 0.04 : 0.028)
                 for n in bladesList {
-                    let err1 = abs(freqHz - f0 * Double(n))
-                    let tol1 = max(baseMin, freqHz * baseRatio)
-                    if err1 <= tol1, bestTierMatch == nil || err1 < bestTierMatch!.err {
-                        bestTierMatch = (err1, n, freqHz / Double(n) * 60.0, "\(h.label) (\(n)b)")
-                    }
-                    if tier == 0 {
-                        let err2 = abs(freqHz - f0 * Double(n) * 2.0)
-                        let tol2 = max(h.toleranceHz != nil ? (h.toleranceHz! * 1.25) : 16.0, tol1 * 1.15)
-                        if err2 <= tol2, bestTierMatch == nil || err2 < bestTierMatch!.err {
-                            bestTierMatch = (err2, n, freqHz / Double(n * 2) * 60.0, "\(h.label) 2×(\(n)b)")
+                    let maxHarm = (tier == 0) ? 4 : 2
+                    for m in 1...maxHarm {
+                        let mf = Double(m)
+                        let err = abs(freqHz - f0 * Double(n) * mf)
+                        let baseTol = max(baseMin, freqHz * baseRatio)
+                        let tol = m == 1 ? baseTol : max(h.toleranceHz != nil ? (h.toleranceHz! * (1.0 + 0.2 * mf)) : (16.0 + 2.0 * mf), baseTol * (1.05 + 0.1 * mf))
+                        if err <= tol, bestTierMatch == nil || err < bestTierMatch!.err {
+                            let multPrefix = m == 1 ? "" : "\(m)×"
+                            bestTierMatch = (err, n, freqHz / (Double(n) * mf) * 60.0, "\(h.label) \(multPrefix)(\(n)b)")
                         }
                     }
                 }
@@ -866,16 +940,18 @@ public final class AcousticEngine {
             }
         }
 
-        // 1b. Legacy Alpha/Beta/PSU hint match across common blade counts
+        // 1b. Legacy Alpha/Beta/PSU hint match across common blade counts (1x..4x harmonics)
         for (label, rpmOpt) in [("Alpha CPU?", alphaRpm), ("Beta CPU?", betaRpm)] {
             if let rpm = rpmOpt, rpm > 500 {
                 let f0 = rpm / 60.0
                 for n in candidates {
-                    if abs(freqHz - f0 * Double(n)) <= max(18.0, freqHz * 0.035) {
-                        return (n, freqHz / Double(n) * 60.0, "\(label) (\(n)b)")
-                    }
-                    if abs(freqHz - f0 * Double(n) * 2.0) <= max(25.0, freqHz * 0.035) {
-                        return (n, freqHz / Double(n * 2) * 60.0, "\(label) 2×(\(n)b)")
+                    for m in 1...4 {
+                        let mf = Double(m)
+                        let tol = max(m == 1 ? 18.0 : 25.0, freqHz * 0.035)
+                        if abs(freqHz - f0 * Double(n) * mf) <= tol {
+                            let multPrefix = m == 1 ? "" : "\(m)×"
+                            return (n, freqHz / (Double(n) * mf) * 60.0, "\(label) \(multPrefix)(\(n)b)")
+                        }
                     }
                 }
             }
@@ -912,7 +988,7 @@ public final class AcousticEngine {
         }
         let chosenN = bestScore >= 14.0 ? bestN : nil
         let rpm = chosenN.map { freqHz / Double($0) * 60.0 }
-        let hint = chosenN.map { "Fan (\($0)b)" } ?? "Tone"
+        let hint = chosenN.map { "Fan (\($0)b)" } ?? (freqHz >= 2200.0 ? "HF Whine" : "Tone")
         return (chosenN, rpm, hint)
     }
 
@@ -1034,19 +1110,23 @@ public final class AcousticEngine {
         return (score, label)
     }
 
-    /// Isolates acoustic roughness, beating, and band loudness attributable to the controllable
-    /// alpha + beta fans (and their cross-terms against static room tones), ignoring static-vs-static saturation.
+    /// Isolates acoustic roughness, beating, HF harmonic clashes (1x..4x BPF), and band loudness
+    /// attributable to controllable alpha + beta fans (and their cross-terms against static room tones).
     public static func computeControllableScore(
         snapshot: AcousticSnapshot,
         alphaBpfHz: Double,
         betaBpfHz: Double,
         staticBgHz: [Double]
     ) -> (cost: Double, diss: Double, bandDba: Double, nbSwingDb: Double) {
+        let harmonics: [(Double, Double)] = [(1.0, 1.0), (2.0, 0.45), (3.0, 0.25), (4.0, 0.15)]
         var dissRaw = 0.0
-        for ha in [1.0, 2.0] {
-            for hb in [1.0, 2.0] {
-                let w = (ha == 1.0 && hb == 1.0) ? 1.0 : 0.35
-                dissRaw += plompLeveltDissonance(f1: alphaBpfHz * ha, f2: betaBpfHz * hb, a1: w, a2: w)
+        for (ha, wa) in harmonics {
+            for (hb, wb) in harmonics {
+                let f1 = alphaBpfHz * ha
+                let f2 = betaBpfHz * hb
+                if f1 > 7500.0 || f2 > 7500.0 { continue }
+                let w = min(wa, wb)
+                dissRaw += plompLeveltDissonance(f1: f1, f2: f2, a1: w, a2: w)
             }
         }
         let dfPair = abs(alphaBpfHz - betaBpfHz)
@@ -1058,29 +1138,53 @@ public final class AcousticEngine {
         if ratioPair >= 1.03 && ratioPair <= 1.165 {
             beatPenalty += 18.0
         }
-
-        // Cross-terms: controllable alpha/beta interacting with static room peaks (ignore static-vs-static!)
-        let cleanBg = Array(Set(staticBgHz.filter { $0 > 100.0 }.map { round($0) })).sorted()
-        var staticPenalty = 0.0
-        for fBg in cleanBg {
-            dissRaw += 0.55 * plompLeveltDissonance(f1: alphaBpfHz, f2: fBg, a1: 1.0, a2: 0.75)
-            dissRaw += 0.55 * plompLeveltDissonance(f1: betaBpfHz, f2: fBg, a1: 1.0, a2: 0.75)
-            for bpf in [alphaBpfHz, betaBpfHz] {
-                let dfBg = abs(bpf - fBg)
-                let rBg = max(bpf, fBg) / max(min(bpf, fBg), 1.0)
-                if dfBg <= 25.0 {
-                    staticPenalty += 14.0 * (1.0 - dfBg / 25.0)
-                } else if rBg >= 1.03 && rBg <= 1.15 {
-                    staticPenalty += 7.0
+        // Penalize 2x..4x harmonic beat clashes (< 24 Hz)
+        for (ha, wa) in harmonics where ha > 1.0 {
+            for (hb, wb) in harmonics {
+                let dfH = abs(alphaBpfHz * ha - betaBpfHz * hb)
+                if dfH < 24.0 && alphaBpfHz * ha <= 7200.0 && betaBpfHz * hb <= 7200.0 {
+                    beatPenalty += min(wa, wb) * 26.0 * (1.0 - dfH / 24.0)
                 }
             }
         }
 
-        // Extract band-limited dBA specifically around alpha & beta BPFs when present in live peaks
+        // Cross-terms: controllable alpha/beta 1x..4x harmonics interacting with static/Zeta/Delta room peaks
+        let cleanBg = Array(Set(staticBgHz.filter { $0 > 100.0 && $0 <= 7200.0 }.map { round($0) })).sorted()
+        var staticPenalty = 0.0
+        for fBg in cleanBg {
+            for (h, wh) in harmonics {
+                let fh = alphaBpfHz * h
+                if fh <= 7200.0 {
+                    dissRaw += 0.55 * wh * plompLeveltDissonance(f1: fh, f2: fBg, a1: 1.0, a2: 0.75)
+                }
+                let bh = betaBpfHz * h
+                if bh <= 7200.0 {
+                    dissRaw += 0.55 * wh * plompLeveltDissonance(f1: bh, f2: fBg, a1: 1.0, a2: 0.75)
+                }
+            }
+            for bpf in [alphaBpfHz, betaBpfHz] {
+                for (h, wh) in harmonics {
+                    let fh = bpf * h
+                    if fh > 7200.0 { continue }
+                    let dfBg = abs(fh - fBg)
+                    let rBg = max(fh, fBg) / max(min(fh, fBg), 1.0)
+                    if dfBg <= 25.0 {
+                        staticPenalty += wh * 14.0 * (1.0 - dfBg / 25.0)
+                    } else if h <= 2.0 && rBg >= 1.03 && rBg <= 1.15 {
+                        staticPenalty += wh * 7.0
+                    }
+                }
+            }
+        }
+
+        // Extract band-limited dBA specifically around alpha & beta BPFs (1x..4x) when present in live peaks
         var bandLevels: [Double] = []
         for pk in snapshot.topPeaks {
-            if abs(pk.freqHz - alphaBpfHz) <= 28.0 || abs(pk.freqHz - betaBpfHz) <= 28.0 ||
-               abs(pk.freqHz - alphaBpfHz * 2.0) <= 35.0 || abs(pk.freqHz - betaBpfHz * 2.0) <= 35.0 {
+            let matched = [1.0, 2.0, 3.0, 4.0].contains { m in
+                let tol = m <= 1.0 ? 28.0 : 38.0
+                return abs(pk.freqHz - alphaBpfHz * m) <= tol || abs(pk.freqHz - betaBpfHz * m) <= tol
+            }
+            if matched {
                 bandLevels.append(pk.levelDba)
             }
         }
@@ -1092,26 +1196,43 @@ public final class AcousticEngine {
             bandDba = snapshot.splDba - 12.0
         }
 
-        // Match live envelope beat swing only if beat frequency matches alpha/beta or cross-static beat
+        // Match live envelope beat swing (1x..4x and cross-static beats) plus upper-band HF warble
         var targetBeats: [Double] = []
-        if dfPair >= 0.4 && dfPair <= 26.0 { targetBeats.append(dfPair) }
+        for (ha, _) in harmonics {
+            for (hb, _) in harmonics {
+                let db = abs(alphaBpfHz * ha - betaBpfHz * hb)
+                if db >= 0.4 && db <= 26.0 { targetBeats.append(db) }
+            }
+        }
         for fBg in cleanBg {
             for bpf in [alphaBpfHz, betaBpfHz] {
-                let db = abs(bpf - fBg)
-                if db >= 0.4 && db <= 26.0 { targetBeats.append(db) }
+                for (h, _) in harmonics {
+                    let db = abs(bpf * h - fBg)
+                    if db >= 0.4 && db <= 26.0 { targetBeats.append(db) }
+                }
             }
         }
         var matchedMod = 0.0
         for bp in snapshot.beatSpectrum where targetBeats.contains(where: { abs($0 - bp.freqHz) <= 3.0 }) {
             matchedMod = max(matchedMod, bp.modDepthPct)
         }
-        let nearLoudest = snapshot.topPeaks.first.map {
-            abs($0.freqHz - alphaBpfHz) <= 28.0 || abs($0.freqHz - betaBpfHz) <= 28.0
+        let hfWarbleSwing = snapshot.warbleBands
+            .filter { $0.lowHz >= 900.0 && $0.modDepthPct >= 6.0 }
+            .map { $0.swingDb }
+            .max() ?? 0.0
+        let nearLoudest = snapshot.topPeaks.first.map { pk in
+            [1.0, 2.0, 3.0, 4.0].contains { m in
+                abs(pk.freqHz - alphaBpfHz * m) <= 32.0 || abs(pk.freqHz - betaBpfHz * m) <= 32.0
+            }
         } ?? false
-        let nbSwing = nearLoudest ? snapshot.narrowbandSwingDb : min(snapshot.narrowbandSwingDb, matchedMod * 0.45)
+        let nbSwing = max(nearLoudest ? snapshot.narrowbandSwingDb : min(snapshot.narrowbandSwingDb, matchedMod * 0.45), hfWarbleSwing * 0.75)
 
         let dissScore = min(100.0, max(0.0, dissRaw * 95.0 + beatPenalty + staticPenalty + matchedMod * 0.35))
-        let cost = 0.45 * dissScore + 0.35 * max(0.0, bandDba + 90.0) + 0.20 * min(100.0, nbSwing * 3.5)
+        let cost = 0.40 * dissScore
+                 + 0.30 * max(0.0, bandDba + 90.0)
+                 + 0.16 * min(100.0, nbSwing * 3.5)
+                 + 0.18 * snapshot.hfWhineScore
+                 - 4.0 * snapshot.spectralFlatness
         return (cost, dissScore, bandDba, nbSwing)
     }
 
@@ -1141,7 +1262,8 @@ public final class AcousticEngine {
         ttRpms: [Double],
         z0: Int,
         z1: Int,
-        snapshot: AcousticSnapshot? = nil
+        snapshot: AcousticSnapshot? = nil,
+        roomObstacleHz: [Double] = []
     ) -> (cost: Double, ttDiss: Double, internalDiss: Double, bandDba: Double, matchedSwingDb: Double, intervalSummary: String) {
         let weights: [String: Double] = [
             "FAN2": 1.0, "FAN3": 1.0, "FAN5": 1.0,
@@ -1287,8 +1409,31 @@ public final class AcousticEngine {
             }
         }
 
+        // Cross-machine obstacle clash check (Alpha, Beta, Zeta harmonics colliding with Delta z0 case/rear fans)
+        var crossRoomPen = 0.0
+        if !roomObstacleHz.isEmpty {
+            let cleanRoom = Array(Set(roomObstacleHz.filter { $0 >= 100.0 && $0 <= 3600.0 }.map { round($0) })).sorted()
+            for name in fanOrder {
+                guard let rpmF = fans[name], rpmF > 400.0 else { continue }
+                let w = weights[name] ?? 0.85
+                for blades in [7.0, 9.0] {
+                    let f1 = rpmF * blades / 60.0
+                    for mult in [1.0, 2.0] {
+                        let fCheck = f1 * mult
+                        let mhWeight = (mult == 1.0 && blades == 7.0) ? 1.0 : 0.45
+                        for fObs in cleanRoom {
+                            let dfObs = abs(fCheck - fObs)
+                            if dfObs <= 18.0 {
+                                crossRoomPen += w * mhWeight * 16.0 * (1.0 - dfObs / 18.0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let ttDiss = min(100.0, max(0.0, ttRaw))
-        let internalDiss = min(100.0, max(0.0, intRaw))
+        let internalDiss = min(100.0, max(0.0, intRaw + crossRoomPen))
         let dutyCost = 0.70 * Double(z0) + 0.16 * pow(max(0.0, Double(z0) - 12.0), 2.0)
 
         let bandDba: Double
@@ -1312,12 +1457,13 @@ public final class AcousticEngine {
                 maxMod = max(maxMod, bp.modDepthPct)
             }
             var interSwing = 0.0
-            if let inter = snap.dominantInterference, inter.carrierHz >= 80.0 && inter.carrierHz <= 1300.0 {
+            if let inter = snap.dominantInterference, inter.carrierHz >= 80.0 && inter.carrierHz <= 3600.0 {
                 interSwing = inter.swingDb
             }
             let baseSwing = maxMod > 0.0 ? min(snap.narrowbandSwingDb, max(3.0, maxMod * 0.55)) : snap.narrowbandSwingDb * 0.5
             matchedSwingDb = max(baseSwing, interSwing)
-            totalCost = 0.38 * ttDiss + 0.20 * internalDiss + 0.24 * max(0.0, bandDba + 90.0) + 0.18 * min(100.0, matchedSwingDb * 3.5) + 0.5 * dutyCost
+            let smoothAdj = (0.12 * snap.hfWhineScore) - (4.0 * snap.spectralFlatness)
+            totalCost = 0.38 * ttDiss + 0.20 * internalDiss + 0.24 * max(0.0, bandDba + 90.0) + 0.18 * min(100.0, matchedSwingDb * 3.5) + 0.5 * dutyCost + smoothAdj
         } else {
             bandDba = -55.0
             matchedSwingDb = 0.0
@@ -1456,10 +1602,19 @@ public final class AcousticEngine {
     }
 
     public static func computeWarbleHunterScore(
-        snapshot: AcousticSnapshot
+        snapshot: AcousticSnapshot,
+        mode: WarbleHuntMode = .lowMid
     ) -> (score: Double, maxWarbleSwing: Double, maxWarbleHz: Double, maxWarbleBand: String, bassPeakDb: Double) {
-        let lowMid = snapshot.warbleBands.filter { $0.lowHz < 520.0 }
-        let targetBands = lowMid.isEmpty ? snapshot.warbleBands : lowMid
+        let filteredBands: [WarbleBandMetric]
+        switch mode {
+        case .lowMid:
+            filteredBands = snapshot.warbleBands.filter { $0.lowHz < 520.0 }
+        case .fullSpectrum:
+            filteredBands = snapshot.warbleBands
+        case .alphaBetaHF:
+            filteredBands = snapshot.warbleBands.filter { $0.lowHz >= 520.0 }
+        }
+        let targetBands = filteredBands.isEmpty ? snapshot.warbleBands : filteredBands
         let worstBand = targetBands.max { ($0.swingDb + 0.35 * $0.modDepthPct) < ($1.swingDb + 0.35 * $1.modDepthPct) }
         let maxSwing = worstBand?.swingDb ?? snapshot.narrowbandSwingDb
         let maxWarbleHz = worstBand?.warbleHz ?? snapshot.dominantBeatHz
@@ -1469,8 +1624,118 @@ public final class AcousticEngine {
         let warbleTerm = 2.6 * maxSwing + 0.45 * min(60.0, modDepth)
         let splTerm = 0.75 * max(0.0, snapshot.splDba + 90.0)
         let bassTerm = 0.30 * max(0.0, bassPeakDb + 80.0)
-        let total = warbleTerm + splTerm + bassTerm + 0.12 * snapshot.dissonanceScore
+        let extraTerm: Double
+        switch mode {
+        case .lowMid:
+            extraTerm = 0.0
+        case .fullSpectrum:
+            extraTerm = 0.38 * snapshot.hfWhineScore + 10.0 * (1.0 - snapshot.spectralFlatness)
+        case .alphaBetaHF:
+            extraTerm = 0.55 * snapshot.hfWhineScore + 0.16 * snapshot.dissonanceScore + 12.0 * (1.0 - snapshot.spectralFlatness)
+        }
+        let total = warbleTerm + splTerm + bassTerm + 0.12 * snapshot.dissonanceScore + extraTerm
         return (total, maxSwing, maxWarbleHz, maxBandLbl, bassPeakDb)
+    }
+
+    public static func diagnoseRoomClashes(snapshot: AcousticSnapshot) -> RoomClashDiagnosis {
+        let lowMidBands = snapshot.warbleBands.filter { $0.lowHz < 520.0 }
+        let highBands = snapshot.warbleBands.filter { $0.lowHz >= 520.0 }
+        let worstLow = lowMidBands.max { ($0.swingDb + 0.3 * $0.modDepthPct) < ($1.swingDb + 0.3 * $1.modDepthPct) }
+        let worstHigh = highBands.max { ($0.swingDb + 0.3 * $0.modDepthPct) < ($1.swingDb + 0.3 * $1.modDepthPct) }
+        let worstOverall = snapshot.warbleBands.max { ($0.swingDb + 0.3 * $0.modDepthPct) < ($1.swingDb + 0.3 * $1.modDepthPct) }
+
+        if snapshot.spectralFlatness >= 0.40 && snapshot.hfWhineScore < 20.0 {
+            let wBand = worstOverall?.label ?? "Broadband"
+            let wSwing = worstOverall?.swingDb ?? snapshot.narrowbandSwingDb
+            return RoomClashDiagnosis(
+                severity: "ok",
+                headline: String(format: "Room Smooth (flatness %.0f%%, HF whine %.0f/100)", snapshot.spectralFlatness * 100.0, snapshot.hfWhineScore),
+                detail: String(format: "Smooth broadband air • HF whine %.0f/100 • Flatness %.0f%%", snapshot.hfWhineScore, snapshot.spectralFlatness * 100.0),
+                recommendedTarget: "none",
+                worstBand: wBand,
+                worstSwingDb: wSwing,
+                hfWhineScore: snapshot.hfWhineScore
+            )
+        }
+
+        let lowHot = (worstLow?.swingDb ?? 0.0) >= 7.5 && (worstLow?.modDepthPct ?? 0.0) >= 15.0
+        let highHot = (worstHigh?.swingDb ?? 0.0) >= 7.5 && (worstHigh?.modDepthPct ?? 0.0) >= 15.0
+        let hfHot = snapshot.hfWhineScore >= 42.0
+
+        var interIsDelta = false
+        var interIsAlphaBeta = false
+        if let inter = snapshot.dominantInterference, inter.modDepthPct >= 14.0 || inter.f2Hz != nil {
+            let sAll = "\(inter.source1) \(inter.source2) \(inter.bandLabel)".lowercased()
+            if sAll.contains("delta") || sAll.contains("bh") || inter.carrierHz < 520.0 {
+                interIsDelta = true
+            }
+            if sAll.contains("alpha") || sAll.contains("beta") || sAll.contains("psu") || inter.carrierHz >= 520.0 {
+                interIsAlphaBeta = true
+            }
+        }
+
+        let lowAlert = lowHot || interIsDelta
+        let highAlert = highHot || hfHot || interIsAlphaBeta
+
+        if lowAlert && highAlert {
+            let wBand = worstOverall?.label ?? "Multi-Band"
+            let wSwing = worstOverall?.swingDb ?? snapshot.narrowbandSwingDb
+            let hfTxt = snapshot.hfPeakHz.map { String(format: " + HF %.0f Hz", $0) } ?? ""
+            return RoomClashDiagnosis(
+                severity: "alert",
+                headline: String(format: "Fleet Warble (%@ %.1f Hz, %.1f dB%@)", wBand, worstOverall?.warbleHz ?? snapshot.dominantBeatHz, wSwing, hfTxt),
+                detail: String(format: "Both Delta low/mid and α+β high bands active • HF %.0f/100 • Flat %.0f%%", snapshot.hfWhineScore, snapshot.spectralFlatness * 100.0),
+                recommendedTarget: "fleet",
+                worstBand: wBand,
+                worstSwingDb: wSwing,
+                hfWhineScore: snapshot.hfWhineScore
+            )
+        } else if highAlert {
+            let wBand = worstHigh?.label ?? "HF / Upper"
+            let wSwing = max(worstHigh?.swingDb ?? 0.0, snapshot.dominantInterference?.swingDb ?? 0.0)
+            let carrier = worstHigh?.carrierHz ?? snapshot.hfPeakHz ?? 0.0
+            let wHz = worstHigh?.warbleHz ?? snapshot.dominantBeatHz
+            let headline = (highHot || interIsAlphaBeta)
+                ? String(format: "α+β HF Warble (%.1f Hz @ %.0f Hz, %.1f dB swing)", wHz, carrier, wSwing)
+                : String(format: "HF Whine @ %.0f Hz (%.0f/100)", snapshot.hfPeakHz ?? carrier, snapshot.hfWhineScore)
+            return RoomClashDiagnosis(
+                severity: "alert",
+                headline: headline,
+                detail: String(format: "%@ • HF %.0f/100 • Flatness %.0f%% — recommend α+β Warble & HF Hunt", wBand, snapshot.hfWhineScore, snapshot.spectralFlatness * 100.0),
+                recommendedTarget: "alphaBeta",
+                worstBand: wBand,
+                worstSwingDb: wSwing,
+                hfWhineScore: snapshot.hfWhineScore
+            )
+        } else if lowAlert {
+            let wBand = worstLow?.label ?? "Case / TT"
+            let wSwing = max(worstLow?.swingDb ?? 0.0, snapshot.dominantInterference?.swingDb ?? 0.0)
+            let wHz = worstLow?.warbleHz ?? snapshot.dominantBeatHz
+            return RoomClashDiagnosis(
+                severity: "alert",
+                headline: String(format: "Delta/TT Warble (%.1f Hz in %@, %.1f dB swing)", wHz, wBand, wSwing),
+                detail: String(format: "Low/mid clash detected • Flatness %.0f%% — recommend Delta Warble Hunt", snapshot.spectralFlatness * 100.0),
+                recommendedTarget: "delta",
+                worstBand: wBand,
+                worstSwingDb: wSwing,
+                hfWhineScore: snapshot.hfWhineScore
+            )
+        }
+
+        let wBand = worstOverall?.label ?? "Broadband"
+        let wSwing = worstOverall?.swingDb ?? snapshot.narrowbandSwingDb
+        let warn = wSwing >= 5.0 || snapshot.hfWhineScore >= 28.0
+        return RoomClashDiagnosis(
+            severity: warn ? "watch" : "ok",
+            headline: String(format: warn ? "Mild %@ (%.1f dB swing)" : "Room Smooth (flatness %.0f%%, HF whine %.0f/100)",
+                             warn ? wBand : snapshot.spectralFlatness * 100.0,
+                             warn ? wSwing : snapshot.hfWhineScore),
+            detail: String(format: "Worst swing %.1f dB (%@) • HF whine %.0f/100 • Flatness %.0f%%", wSwing, wBand, snapshot.hfWhineScore, snapshot.spectralFlatness * 100.0),
+            recommendedTarget: "none",
+            worstBand: wBand,
+            worstSwingDb: wSwing,
+            hfWhineScore: snapshot.hfWhineScore
+        )
     }
 
     // Build AcousticFingerprint from calibration sweep steps
@@ -1564,20 +1829,30 @@ public enum AcousticOptimizer {
                 let bpfB = rpmB / 60.0 * Double(beta.inferredBladeCount)
                 let resPenB = beta.resonantPwms.contains(pb) ? 12.0 : 0.0
 
-                // Multi-harmonic Plomp-Levelt interaction between alpha, beta, and static PSU background tones
+                // Multi-harmonic (1x..4x) Plomp-Levelt interaction between alpha, beta, and static/room background tones
+                let harmonics: [(Double, Double)] = [(1.0, 1.0), (2.0, 0.45), (3.0, 0.25), (4.0, 0.15)]
                 var diss = 0.0
-                for ha in [1.0, 2.0] {
-                    for hb in [1.0, 2.0] {
-                        let w = (ha == 1.0 && hb == 1.0) ? 1.0 : 0.35
-                        diss += AcousticEngine.plompLeveltDissonance(f1: bpfA * ha, f2: bpfB * hb, a1: w, a2: w)
+                for (ha, wa) in harmonics {
+                    for (hb, wb) in harmonics {
+                        let f1 = bpfA * ha
+                        let f2 = bpfB * hb
+                        if f1 > 7500.0 || f2 > 7500.0 { continue }
+                        let w = min(wa, wb)
+                        diss += AcousticEngine.plompLeveltDissonance(f1: f1, f2: f2, a1: w, a2: w)
                     }
                 }
-                for fBg in bg where fBg > 100.0 {
-                    diss += 0.55 * AcousticEngine.plompLeveltDissonance(f1: bpfA, f2: fBg, a1: 1.0, a2: 0.8)
-                    diss += 0.55 * AcousticEngine.plompLeveltDissonance(f1: bpfB, f2: fBg, a1: 1.0, a2: 0.8)
+                for fBg in bg where fBg > 100.0 && fBg <= 7200.0 {
+                    for (h, wh) in harmonics {
+                        if bpfA * h <= 7200.0 {
+                            diss += 0.55 * wh * AcousticEngine.plompLeveltDissonance(f1: bpfA * h, f2: fBg, a1: 1.0, a2: 0.8)
+                        }
+                        if bpfB * h <= 7200.0 {
+                            diss += 0.55 * wh * AcousticEngine.plompLeveltDissonance(f1: bpfB * h, f2: fBg, a1: 1.0, a2: 0.8)
+                        }
+                    }
                 }
 
-                // Explicit penalty against unison beat (<40 Hz) or second-interval clashes (~16:15, 9:8)
+                // Explicit penalty against unison beat (<40 Hz), harmonic beats (<24 Hz at 2x..4x), or second-interval clashes
                 let df = abs(bpfA - bpfB)
                 let ratio = max(bpfA, bpfB) / max(min(bpfA, bpfB), 1.0)
                 var beatPenalty = 0.0
@@ -1586,6 +1861,14 @@ public enum AcousticOptimizer {
                 }
                 if ratio >= 1.03 && ratio <= 1.165 {
                     beatPenalty += 18.0
+                }
+                for (ha, wa) in harmonics where ha > 1.0 {
+                    for (hb, wb) in harmonics {
+                        let dfH = abs(bpfA * ha - bpfB * hb)
+                        if dfH < 24.0 && bpfA * ha <= 7200.0 && bpfB * hb <= 7200.0 {
+                            beatPenalty += min(wa, wb) * 24.0 * (1.0 - dfH / 24.0)
+                        }
+                    }
                 }
                 let predDissScore = min(100.0, diss * 105.0 + beatPenalty)
 
@@ -1711,30 +1994,52 @@ public enum AcousticOptimizer {
                     let rpmSep = abs(rpmA - rpmB)
                     let unisonPen = rpmSep < 420.0 ? (45.0 * (1.0 - rpmSep / 420.0)) : 0.0
 
+                    let harmonics: [(Double, Double)] = [(1.0, 1.0), (2.0, 0.45), (3.0, 0.25), (4.0, 0.15)]
                     var diss = 0.0
-                    for ha in [1.0, 2.0] {
-                        for hb in [1.0, 2.0] {
-                            let w = (ha == 1.0 && hb == 1.0) ? 1.0 : 0.35
-                            diss += AcousticEngine.plompLeveltDissonance(f1: bpfA * ha, f2: bpfB * hb, a1: w, a2: w)
+                    for (ha, wa) in harmonics {
+                        for (hb, wb) in harmonics {
+                            let f1 = bpfA * ha
+                            let f2 = bpfB * hb
+                            if f1 > 7500.0 || f2 > 7500.0 { continue }
+                            let w = min(wa, wb)
+                            diss += AcousticEngine.plompLeveltDissonance(f1: f1, f2: f2, a1: w, a2: w)
                         }
                     }
                     let dfPair = abs(bpfA - bpfB)
                     let rPair = max(bpfA, bpfB) / max(min(bpfA, bpfB), 1.0)
                     var beatPen = (dfPair < 40.0) ? (35.0 * (1.0 - dfPair / 40.0)) : 0.0
                     if rPair >= 1.03 && rPair <= 1.165 { beatPen += 18.0 }
+                    for (ha, wa) in harmonics where ha > 1.0 {
+                        for (hb, wb) in harmonics {
+                            let dfH = abs(bpfA * ha - bpfB * hb)
+                            if dfH < 24.0 && bpfA * ha <= 7200.0 && bpfB * hb <= 7200.0 {
+                                beatPen += min(wa, wb) * 24.0 * (1.0 - dfH / 24.0)
+                            }
+                        }
+                    }
 
-                    // Static delta / zeta / PSU clash avoidance
+                    // Static delta / zeta / PSU clash avoidance across 1x..4x harmonics
                     var staticPen = 0.0
-                    for fBg in cleanBg {
-                        diss += 0.55 * AcousticEngine.plompLeveltDissonance(f1: bpfA, f2: fBg, a1: 1.0, a2: 0.75)
-                        diss += 0.55 * AcousticEngine.plompLeveltDissonance(f1: bpfB, f2: fBg, a1: 1.0, a2: 0.75)
+                    for fBg in cleanBg where fBg <= 7200.0 {
+                        for (h, wh) in harmonics {
+                            if bpfA * h <= 7200.0 {
+                                diss += 0.55 * wh * AcousticEngine.plompLeveltDissonance(f1: bpfA * h, f2: fBg, a1: 1.0, a2: 0.75)
+                            }
+                            if bpfB * h <= 7200.0 {
+                                diss += 0.55 * wh * AcousticEngine.plompLeveltDissonance(f1: bpfB * h, f2: fBg, a1: 1.0, a2: 0.75)
+                            }
+                        }
                         for bpf in [bpfA, bpfB] {
-                            let dfBg = abs(bpf - fBg)
-                            let rBg = max(bpf, fBg) / max(min(bpf, fBg), 1.0)
-                            if dfBg <= 25.0 {
-                                staticPen += 14.0 * (1.0 - dfBg / 25.0)
-                            } else if rBg >= 1.03 && rBg <= 1.15 {
-                                staticPen += 7.0
+                            for (h, wh) in harmonics {
+                                let fh = bpf * h
+                                if fh > 7200.0 { continue }
+                                let dfBg = abs(fh - fBg)
+                                let rBg = max(fh, fBg) / max(min(fh, fBg), 1.0)
+                                if dfBg <= 25.0 {
+                                    staticPen += wh * 14.0 * (1.0 - dfBg / 25.0)
+                                } else if h <= 2.0 && rBg >= 1.03 && rBg <= 1.15 {
+                                    staticPen += wh * 7.0
+                                }
                             }
                         }
                     }
@@ -1861,13 +2166,14 @@ public enum AcousticOptimizer {
         ttRpms: [Double],
         liveFanaRpm: Double? = nil,
         fixedZ1: Int = 70,
-        maxCandidates: Int = 8
+        maxCandidates: Int = 8,
+        roomObstacleHz: [Double] = []
     ) -> [DeltaTTCandidate] {
         let z0Grid = [8, 10, 12, 14, 16, 18, 20, 22, 24]
         var all: [DeltaTTCandidate] = []
         for z0 in z0Grid {
             let fans = AcousticEngine.estimateDeltaFans(z0: z0, z1: fixedZ1, liveFanaRpm: liveFanaRpm)
-            let sc = AcousticEngine.computeDeltaTTScore(fans: fans, ttRpms: ttRpms, z0: z0, z1: fixedZ1, snapshot: nil)
+            let sc = AcousticEngine.computeDeltaTTScore(fans: fans, ttRpms: ttRpms, z0: z0, z1: fixedZ1, snapshot: nil, roomObstacleHz: roomObstacleHz)
             let note = sc.ttDiss < 12.0 ? "Harmonic off BH0/1" : sc.intervalSummary
             all.append(DeltaTTCandidate(
                 z0: z0,

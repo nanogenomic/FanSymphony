@@ -349,7 +349,7 @@ struct DSPTestRunner {
         }
         let s11W = engine.analyze(samples: warbleWave, sampleRate: sr)
         let s11S = engine.analyze(samples: steadyWave, sampleRate: sr)
-        check(s11W.warbleBands.count == 5, "Expected 5 warble bands, got \(s11W.warbleBands.count)")
+        check(s11W.warbleBands.count == 7, "Expected 7 warble bands, got \(s11W.warbleBands.count)")
         let midBand = s11W.warbleBands.first { $0.label.contains("180-320") }
         check(midBand != nil, "Expected Mid Case (180-320) band")
         check(abs((midBand?.warbleHz ?? 0) - 2.5) < 0.45, "Expected ~2.5 Hz warble in 180-320 band, got \(midBand?.warbleHz ?? 0)")
@@ -515,6 +515,82 @@ struct DSPTestRunner {
         check(sameRoom.inRoom == true && remoteHost.inRoom == false,
               "Same-room pulse (+3.5 dB, 7b) must verify room presence while -61.8 dB remote stays false")
         print("Test13-18 autodetection & autocalibration unit tests PASSED")
+
+        // 19. High-frequency (2.2-4.6 kHz) warble detection & .alphaBetaHF hunter scoring
+        let n19 = Int(sr * 4.0)
+        var hfWarbleWave = [Float](repeating: 0, count: n19)
+        var hfCleanWave = [Float](repeating: 0, count: n19)
+        for i in 0..<n19 {
+            let t = Double(i) / sr
+            let sW = 0.16 * sin(2.0 * .pi * 2263.0 * t)
+                   + 0.16 * sin(2.0 * .pi * 2267.0 * t)
+                   + 0.14 * sin(2.0 * .pi * 4520.0 * t)
+                   + 0.14 * sin(2.0 * .pi * 4525.5 * t)
+            hfWarbleWave[i] = Float(sW * 0.5)
+            hfCleanWave[i] = Float((0.18 * sin(2.0 * .pi * 1132.0 * t) + 0.12 * sin(2.0 * .pi * 1509.0 * t)) * 0.5)
+        }
+        let s19W = engine.analyze(samples: hfWarbleWave, sampleRate: sr, alphaRpmHint: 9700.0)
+        let s19C = engine.analyze(samples: hfCleanWave, sampleRate: sr, alphaRpmHint: 9700.0)
+        check(s19W.warbleBands.count == 7, "Expected 7 warble bands, got \(s19W.warbleBands.count)")
+        check((s19W.hfPeakHz ?? 0.0) >= 1800.0 && s19W.hfWhineScore > 30.0,
+              "Expected HF whine detection (>30) for 2263/4520 Hz peaks, got hfWhine=\(s19W.hfWhineScore)")
+        let hfBand2x = s19W.warbleBands.first { $0.lowHz == 1800.0 }
+        let hfBand4x = s19W.warbleBands.first { $0.lowHz == 3600.0 }
+        check(abs((hfBand2x?.warbleHz ?? 0) - 4.0) < 0.6 && (hfBand2x?.swingDb ?? 0) > 6.0,
+              "Expected ~4 Hz warble in 1.8-3.6 kHz band, got \(String(describing: hfBand2x))")
+        check(abs((hfBand4x?.warbleHz ?? 0) - 5.5) < 0.6 && (hfBand4x?.swingDb ?? 0) > 6.0,
+              "Expected ~5.5 Hz warble in 3.6-8.0 kHz band, got \(String(describing: hfBand4x))")
+        let whHfBad = AcousticEngine.computeWarbleHunterScore(snapshot: s19W, mode: .alphaBetaHF)
+        let whHfClean = AcousticEngine.computeWarbleHunterScore(snapshot: s19C, mode: .alphaBetaHF)
+        check(whHfClean.score < whHfBad.score,
+              ".alphaBetaHF hunter must score clean chord (\(whHfClean.score)) strictly below HF warble (\(whHfBad.score))")
+        print(String(format: "Test19 HF 2.2-4.6kHz warble: 2x=%.2fHz(%.1fdB) 4x=%.2fHz(%.1fdB) hfWhine=%.1f score(clean=%.1f < bad=%.1f)",
+                     hfBand2x?.warbleHz ?? 0, hfBand2x?.swingDb ?? 0, hfBand4x?.warbleHz ?? 0, hfBand4x?.swingDb ?? 0,
+                     s19W.hfWhineScore, whHfClean.score, whHfBad.score))
+
+        // 20. 3x/4x harmonic clash penalty & Delta roomObstacleHz avoidance
+        // Suppose alphaBpf=800 Hz (3x=2400 Hz) and betaBpf=600 Hz (4x=2400 Hz -> exact 3x/4x collision!) vs betaBpf=640 Hz (4x=2560 Hz)
+        let clashHarm = AcousticEngine.computeControllableScore(snapshot: s19W, alphaBpfHz: 800.0, betaBpfHz: 600.02, staticBgHz: [])
+        let clearHarm = AcousticEngine.computeControllableScore(snapshot: s19W, alphaBpfHz: 800.0, betaBpfHz: 642.0, staticBgHz: [])
+        check(clashHarm.diss > clearHarm.diss,
+              "3x/4x collision (2400 vs 2400 Hz, diss=\(clashHarm.diss)) must have higher dissonance than clear 642 Hz (\(clearHarm.diss))")
+        let deltaObsFans = AcousticEngine.estimateDeltaFans(z0: 10, z1: 90, liveFanaRpm: 1400.0)
+        let f2Hz = (deltaObsFans["FAN2"] ?? 2100.0) * 7.0 / 60.0
+        let scNoObs = AcousticEngine.computeDeltaTTScore(fans: deltaObsFans, ttRpms: liveTT, z0: 10, z1: 90, snapshot: nil, roomObstacleHz: [])
+        let scWithObs = AcousticEngine.computeDeltaTTScore(fans: deltaObsFans, ttRpms: liveTT, z0: 10, z1: 90, snapshot: nil, roomObstacleHz: [f2Hz])
+        check(scWithObs.internalDiss > scNoObs.internalDiss && scWithObs.cost > scNoObs.cost,
+              "Delta score must penalize cross-machine collision at \(f2Hz) Hz")
+        print("Test20 3x/4x harmonic + Delta roomObstacleHz tests PASSED")
+
+        // 21. spectralFlatness & hfWhineScore: smooth broadband noise vs piercing 4.5 kHz whistle
+        var state: UInt64 = 0x9E3779B97F4A7C15
+        var broadbandNoise = [Float](repeating: 0, count: n19)
+        var whistleWave = [Float](repeating: 0, count: n19)
+        for i in 0..<n19 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let r = (Double(state >> 33) / Double(1 << 31)) * 2.0 - 1.0
+            broadbandNoise[i] = Float(r * 0.04)
+            let t = Double(i) / sr
+            whistleWave[i] = Float(r * 0.005 + 0.25 * sin(2.0 * .pi * 4500.0 * t))
+        }
+        let s21Smooth = engine.analyze(samples: broadbandNoise, sampleRate: sr)
+        let s21Whistle = engine.analyze(samples: whistleWave, sampleRate: sr)
+        check(s21Smooth.spectralFlatness > s21Whistle.spectralFlatness * 2.0 && s21Smooth.hfWhineScore < 15.0 && s21Whistle.hfWhineScore > 30.0,
+              "Broadband flatness (\(s21Smooth.spectralFlatness)) must exceed whistle (\(s21Whistle.spectralFlatness)) with low HF whine (\(s21Smooth.hfWhineScore) vs \(s21Whistle.hfWhineScore))")
+        print(String(format: "Test21 spectral smoothness: flat(noise=%.3f > whistle=%.3f) hfWhine(noise=%.1f < whistle=%.1f)",
+                     s21Smooth.spectralFlatness, s21Whistle.spectralFlatness, s21Smooth.hfWhineScore, s21Whistle.hfWhineScore))
+
+        // 22. diagnoseRoomClashes classifications
+        let dHf = AcousticEngine.diagnoseRoomClashes(snapshot: s19W)
+        let dDelta = AcousticEngine.diagnoseRoomClashes(snapshot: s11W)
+        let dOk = AcousticEngine.diagnoseRoomClashes(snapshot: s21Smooth)
+        check(dHf.severity == "alert" && (dHf.recommendedTarget == "alphaBeta" || dHf.recommendedTarget == "fleet"),
+              "Expected alert/alphaBeta diagnosis for HF warble, got \(dHf)")
+        check(dDelta.severity == "alert" && (dDelta.recommendedTarget == "delta" || dDelta.recommendedTarget == "fleet"),
+              "Expected alert/delta diagnosis for 220 Hz warble, got \(dDelta)")
+        check(dOk.severity == "ok" && dOk.recommendedTarget == "none",
+              "Expected ok/none diagnosis for smooth broadband noise, got \(dOk)")
+        print("Test22 diagnoseRoomClashes PASSED (\(dHf.headline) | \(dDelta.headline) | \(dOk.headline))")
 
         print("ALL FANSYMPHONY TESTS PASSED")
     }
