@@ -2597,7 +2597,6 @@ final class FanSymphonyModel: ObservableObject {
             let betaReady = cpuHosts.contains("beta") && betaSudo
             let zetaSudo = allowZeta ? await fleet.checkSudo("zeta") : false
             let zetaReady = allowZeta && zetaState.reachable && (zetaSudo || zetaState.duoUnlocked == true)
-            let betaReady = cpuHosts.contains("beta") && betaSudo
 
             if !cpuHosts.isEmpty && !alphaReady && !betaReady {
                 appendExperimentRecord(ExperimentRecord(
