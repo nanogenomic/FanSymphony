@@ -70,6 +70,8 @@ final class FanSymphonyModel: ObservableObject {
     @Published var roomDiagnosis: RoomClashDiagnosis? = nil
     @Published var autoHuntWatch: Bool = false
     @Published var autoHuntAutoNudge: Bool = false
+    @Published var majorHarmonyMode: Bool = true
+    @Published var chordHarmony: ChordHarmonySummary? = nil
     @Published var experimentLog: [ExperimentRecord] = []
     @Published var continuousExperiments: Bool = false
     @Published var experimentCycleCount: Int = 0
@@ -273,11 +275,13 @@ final class FanSymphonyModel: ObservableObject {
 
     private func buildExtraFanHints(alphaRpm: Double? = nil, betaRpm: Double? = nil, overrideBlackholeRpms: [Double]? = nil) -> [FanRpmHint] {
         var hints: [FanRpmHint] = []
+        let aBlades = Array(Set([alphaState.cpuBlades, 7])).sorted(by: >)
+        let bBlades = Array(Set([betaState.cpuBlades, 7])).sorted(by: >)
         if let ar = alphaRpm ?? alphaState.cpuRpm {
-            hints.append(FanRpmHint(label: "Alpha CPU", rpm: ar, blades: [7]))
+            hints.append(FanRpmHint(label: "Alpha CPU", rpm: ar, blades: aBlades))
         }
         if let br = betaRpm ?? betaState.cpuRpm {
-            hints.append(FanRpmHint(label: "Beta CPU", rpm: br, blades: [7]))
+            hints.append(FanRpmHint(label: "Beta CPU", rpm: br, blades: bBlades))
         }
         let bhList = overrideBlackholeRpms ?? deltaState.blackholeRpms
         for (i, rpm) in bhList.enumerated() where rpm > 400 {
@@ -293,10 +297,10 @@ final class FanSymphonyModel: ObservableObject {
             hints.append(FanRpmHint(label: "Alpha PSU1", rpm: p1, blades: [4, 5, 6, 7]))
         }
         if let drpm = deltaState.gpuFanRpm, drpm > 400 {
-            hints.append(FanRpmHint(label: "Delta GPU0", rpm: drpm, blades: [1, 15], toleranceHz: 3.5, toleranceRatio: 0.008, priority: 1))
+            hints.append(FanRpmHint(label: "Delta GPU0", rpm: drpm, blades: [22, 23, 35, 15, 1], toleranceHz: 14.0, toleranceRatio: 0.012, priority: 0))
         }
         for (i, zrpm) in zetaState.gpuFanRpms.enumerated() where zrpm > 400 {
-            hints.append(FanRpmHint(label: "Zeta GPU\(i)", rpm: zrpm, blades: [1, 15], toleranceHz: 3.5, toleranceRatio: 0.008, priority: 1))
+            hints.append(FanRpmHint(label: "Zeta GPU\(i)", rpm: zrpm, blades: [35, 36, 15, 1], toleranceHz: 14.0, toleranceRatio: 0.012, priority: 0))
         }
         return hints
     }
@@ -330,9 +334,14 @@ final class FanSymphonyModel: ObservableObject {
             addBg(rpm * 9.0 / 60.0)
         }
         for rpm in zetaState.gpuFanRpms where rpm > 400 {
+            addBg(rpm * 35.0 / 60.0)
             addBg(rpm * 15.0 / 60.0)
             addBg(rpm * 30.0 / 60.0)
             addBg(rpm * 45.0 / 60.0)
+        }
+        if let drpm = deltaState.gpuFanRpm, drpm > 400 {
+            addBg(drpm * 22.0 / 60.0)
+            addBg(drpm * 15.0 / 60.0)
         }
         for prpm in [alphaState.psu0Rpm, alphaState.psu1Rpm].compactMap({ $0 }) where prpm > 3000 {
             addBg(prpm * 5.0 / 60.0)
@@ -404,6 +413,7 @@ final class FanSymphonyModel: ObservableObject {
         self.snapshot = snap
         let diag = AcousticEngine.diagnoseRoomClashes(snapshot: snap)
         self.roomDiagnosis = diag
+        self.chordHarmony = AcousticEngine.evaluateRoomChordHarmony(peaks: snap.topPeaks)
         let activeBins = spectrumFullRange ? snap.spectrumFullBinsDba : snap.spectrumBinsDba
         if !activeBins.isEmpty {
             self.waterfallHistory.append(activeBins)
@@ -847,7 +857,7 @@ final class FanSymphonyModel: ObservableObject {
     private func defaultAlphaFingerprint() -> AcousticFingerprint {
         AcousticFingerprint(
             host: "alpha",
-            inferredBladeCount: 7,
+            inferredBladeCount: alphaState.cpuBlades,
             pwmToRpm: [[55, 5800], [60, 6300], [70, 7200], [80, 8100], [90, 8850], [100, 9700]],
             pwmToDba: [[55, -52], [70, -48], [80, -45], [90, -42], [100, -39]],
             pwmToBpfHz: [],
@@ -860,7 +870,7 @@ final class FanSymphonyModel: ObservableObject {
     private func defaultBetaFingerprint() -> AcousticFingerprint {
         AcousticFingerprint(
             host: "beta",
-            inferredBladeCount: 7,
+            inferredBladeCount: betaState.cpuBlades,
             pwmToRpm: [[55, 5550], [60, 6000], [70, 6900], [80, 7800], [90, 8600], [100, 9400]],
             pwmToDba: [[55, -53], [70, -49], [80, -46], [90, -43], [100, -40]],
             pwmToBpfHz: [],
@@ -874,7 +884,7 @@ final class FanSymphonyModel: ObservableObject {
         let aFp = alphaFingerprint ?? defaultAlphaFingerprint()
         let bFp = betaFingerprint ?? defaultBetaFingerprint()
         let bgHz = currentStaticBackgroundHz()
-        let ranked = AcousticOptimizer.suggestTopChords(alpha: aFp, beta: bFp, maxCandidates: 6)
+        let ranked = AcousticOptimizer.suggestTopChords(alpha: aFp, beta: bFp, maxCandidates: 6, majorHarmony: majorHarmonyMode)
         self.candidates = ranked
         let curves = AcousticOptimizer.synthesizeScalingCurves(
             alpha: aFp,
@@ -882,7 +892,8 @@ final class FanSymphonyModel: ObservableObject {
             staticBgHz: bgHz,
             liveWinner: ranked.first,
             currentAlphaTctl: alphaState.tctl,
-            currentBetaTctl: betaState.tctl
+            currentBetaTctl: betaState.tctl,
+            majorHarmony: majorHarmonyMode
         )
         self.synthesizedCurves = curves
         if let best = ranked.first {
@@ -1185,7 +1196,7 @@ final class FanSymphonyModel: ObservableObject {
         let tt = deltaState.blackholeRpms
         let fana = deltaState.caseFanRpms["FANA"]
         let fixedZ1 = deltaState.zone1Duty ?? 70
-        let ranked = AcousticOptimizer.suggestDeltaTTChords(ttRpms: tt, liveFanaRpm: fana, fixedZ1: fixedZ1, maxCandidates: 8)
+        let ranked = AcousticOptimizer.suggestDeltaTTChords(ttRpms: tt, liveFanaRpm: fana, fixedZ1: fixedZ1, maxCandidates: 8, roomObstacleHz: currentStaticBackgroundHz(), majorHarmony: majorHarmonyMode)
         self.deltaTTCandidates = ranked
         if let top = ranked.first {
             let bhTxt = tt.isEmpty ? "idle" : tt.map { "\(Int($0))" }.joined(separator: "/") + " RPM"
@@ -1745,7 +1756,7 @@ final class FanSymphonyModel: ObservableObject {
                     engine.analyze(samples: samples, sampleRate: 48_000.0, alphaRpmHint: aRpm, betaRpmHint: bRpm, extraFanHints: hints)
                 }.value
                 let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
-                let ttSc = AcousticEngine.computeDeltaTTScore(fans: tel.fans, ttRpms: stepTT, z0: z0, z1: curZ1, snapshot: snap, roomObstacleHz: roomObs)
+                let ttSc = AcousticEngine.computeDeltaTTScore(fans: tel.fans, ttRpms: stepTT, z0: z0, z1: curZ1, snapshot: snap, roomObstacleHz: roomObs, majorHarmony: majorHarmonyMode)
                 let combined = wh.score * 0.70 + ttSc.cost * 0.30
                 z0Rows.append((z0, curZ1, combined, wh.maxWarbleHz, wh.maxWarbleSwing, snap.hfWhineScore, snap.spectralFlatness, snap.splDba, tel.fans, stepTT))
                 log(String(format: "δ Hunt z0=%2d%%: score=%.1f | warble=%.2fHz swing=%.1fdB [%@] | HF=%.0f | Flat=%.0f%% | %.1f dBA",
@@ -1914,7 +1925,8 @@ final class FanSymphonyModel: ObservableObject {
             alphaMaxPwm: 95,
             betaMinPwm: minSafeB,
             betaMaxPwm: 88,
-            maxCandidates: 4
+            maxCandidates: 4,
+            majorHarmony: majorHarmonyMode
         )
 
         var trialPlan: [(pa: Int, pb: Int, spread: Bool)] = [(curA, curB, false)]
@@ -2015,7 +2027,7 @@ final class FanSymphonyModel: ObservableObject {
             let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .alphaBetaHF)
             let aBpf = rpmA / 60.0 * Double(aFp.inferredBladeCount)
             let bBpf = rpmB / 60.0 * Double(bFp.inferredBladeCount)
-            let ctrl = AcousticEngine.computeControllableScore(snapshot: snap, alphaBpfHz: aBpf, betaBpfHz: bBpf, staticBgHz: bgHz)
+            let ctrl = AcousticEngine.computeControllableScore(snapshot: snap, alphaBpfHz: aBpf, betaBpfHz: bBpf, staticBgHz: bgHz, majorHarmony: majorHarmonyMode)
             let combined = wh.score * 0.65 + ctrl.cost * 0.35
 
             if wh.maxWarbleSwing >= 8.5 || snap.hfWhineScore >= 48.0 {
@@ -2338,7 +2350,7 @@ final class FanSymphonyModel: ObservableObject {
                             engine.analyze(samples: s, sampleRate: 48_000.0, alphaRpmHint: aR, betaRpmHint: bR, extraFanHints: hints)
                         }.value
                         let wh = AcousticEngine.computeWarbleHunterScore(snapshot: snap, mode: .fullSpectrum)
-                        let ttSc = AcousticEngine.computeDeltaTTScore(fans: tel.fans, ttRpms: stepTT, z0: tr.z0, z1: tr.z1, snapshot: snap, roomObstacleHz: roomObs)
+                        let ttSc = AcousticEngine.computeDeltaTTScore(fans: tel.fans, ttRpms: stepTT, z0: tr.z0, z1: tr.z1, snapshot: snap, roomObstacleHz: roomObs, majorHarmony: majorHarmonyMode)
                         let trialScore = wh.score * 0.75 + ttSc.cost * 0.25
                         let swingDrop = baseSwing - max(snap.beatSwingDb, snap.narrowbandSwingDb)
                         bestOverallSwingDrop = max(bestOverallSwingDrop, swingDrop)
@@ -2410,7 +2422,8 @@ final class FanSymphonyModel: ObservableObject {
                     alpha: aFp, beta: bFp,
                     alphaMinPwm: minSafeA, alphaMaxPwm: 96,
                     betaMinPwm: minSafeB, betaMaxPwm: 88,
-                    maxCandidates: 2
+                    maxCandidates: 2,
+                    majorHarmony: majorHarmonyMode
                 )
                 let altB = max(minSafeB, min(88, curB >= 68 ? curB - 5 : curB + 5))
                 var cpuTrials: [(pa: Int, pb: Int, spread: Bool, hyp: String)] = [
@@ -2515,7 +2528,8 @@ final class FanSymphonyModel: ObservableObject {
                         )
                         let curves = AcousticOptimizer.synthesizeScalingCurves(
                             alpha: aFp, beta: bFp, staticBgHz: bgHz, liveWinner: winCand,
-                            currentAlphaTctl: alphaState.tctl, currentBetaTctl: betaState.tctl
+                            currentAlphaTctl: alphaState.tctl, currentBetaTctl: betaState.tctl,
+                            majorHarmony: majorHarmonyMode
                         )
                         self.synthesizedCurves = curves
                         do {
@@ -2726,7 +2740,7 @@ struct FanSymphonyApp: App {
     var body: some Scene {
         WindowGroup("FanSymphony — Harmonic Server Fan Tuner") {
             ContentView(model: model)
-                .frame(minWidth: 1180, minHeight: 780)
+                .frame(minWidth: 1220, minHeight: 840)
                 .preferredColorScheme(.dark)
                 .onAppear {
                     appDelegate.model = model
@@ -2740,17 +2754,17 @@ struct ContentView: View {
     @ObservedObject var model: FanSymphonyModel
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 8) {
             topToolbar
             kpiStrip
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 leftChartsColumn
                 rightControlColumn
-                    .frame(width: 430)
+                    .frame(width: 440)
             }
             footerStatusBar
         }
-        .padding(14)
+        .padding(10)
         .background(Color(red: 0.07, green: 0.08, blue: 0.10))
         .sheet(isPresented: $model.showDevicesSheet) {
             DeviceDiscoverySheet(model: model)
@@ -2764,8 +2778,8 @@ struct ContentView: View {
                     .font(.title2)
                     .foregroundColor(.cyan)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("FanSymphony v2.0").font(.headline).bold()
-                    Text("Full-Spectrum Acoustic Hunter & Fleet Coordinator").font(.caption).foregroundColor(.secondary)
+                    Text("FanSymphony v2.1").font(.headline).bold()
+                    Text("Full-Spectrum Major-Chord Hunter & Fleet Coordinator").font(.caption).foregroundColor(.secondary)
                 }
             }
 
@@ -2846,8 +2860,8 @@ struct ContentView: View {
             kpiCard(
                 title: "DISSONANCE & INTERVAL",
                 value: s.map { String(format: "%.0f / 100", $0.dissonanceScore) } ?? "--",
-                sub: s?.intervalLabel ?? "--",
-                accent: (s?.dissonanceScore ?? 0) > 45 ? .red : ((s?.dissonanceScore ?? 0) > 25 ? .yellow : .green)
+                sub: model.chordHarmony.map { String(format: "%@ • Harmony %.0f%%", $0.label, $0.score) } ?? (s?.intervalLabel ?? "--"),
+                accent: (s?.dissonanceScore ?? 0) > 45 ? .red : ((model.chordHarmony?.isMajorConsonant == true) ? .green : ((s?.dissonanceScore ?? 0) > 25 ? .yellow : .green))
             )
             kpiCard(
                 title: "HF WHINE / SMOOTH",
@@ -2968,17 +2982,19 @@ struct ContentView: View {
                     }
                     if model.beatViewMode == 0 {
                         ScrollView {
-                            VStack(spacing: 3) {
+                            VStack(spacing: 2.5) {
                                 ForEach(model.snapshot?.warbleBands ?? []) { wb in
                                     let hotColor: Color = wb.swingDb >= 10.0 ? .red : (wb.swingDb >= 5.5 ? .orange : .green)
                                     let isSolo = (model.soloingBandLabel == wb.label)
-                                    HStack(spacing: 5) {
-                                        VStack(alignment: .leading, spacing: 0.5) {
-                                            Text(wb.label).font(.system(size: 10.5, weight: .bold)).lineLimit(1)
-                                            Text(String(format: "%.2fHz • %2.0f%% • %.0fHz (%@)", wb.warbleHz, wb.modDepthPct, wb.carrierHz, AcousticEngine.musicalNote(forHz: wb.carrierHz)))
-                                                .font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary).lineLimit(1)
-                                        }
-                                        Spacer(minLength: 4)
+                                    HStack(spacing: 4) {
+                                        Text(wb.label)
+                                            .font(.system(size: 10, weight: .bold))
+                                            .lineLimit(1)
+                                        Text(String(format: "%.1fHz·%.0f%%·%.0fHz", wb.warbleHz, wb.modDepthPct, wb.carrierHz))
+                                            .font(.system(size: 9, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 2)
                                         Text(String(format: "%.1fdB", wb.swingDb))
                                             .font(.system(size: 10, design: .monospaced).bold())
                                             .foregroundColor(hotColor)
@@ -2989,7 +3005,7 @@ struct ContentView: View {
                                         .tint(isSolo ? .red : .cyan)
                                         .disabled(!model.micActive)
                                     }
-                                    .padding(.horizontal, 6).padding(.vertical, 2.5)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
                                     .background(hotColor.opacity(0.11))
                                     .cornerRadius(5)
                                 }
@@ -3047,22 +3063,24 @@ struct ContentView: View {
                 .background(Color(white: 0.11))
                 .cornerRadius(10)
             }
-            .frame(height: 278)
+            .frame(height: 255)
         }
     }
 
     private func currentFanGuides() -> [(hz: Double, label: String, color: Color)] {
         var out: [(Double, String, Color)] = []
+        let alphaB = Double(max(1, model.alphaState.cpuBlades))
         if let rA = model.alphaState.cpuRpm, rA > 500 {
-            out.append((rA * 7.0 / 60.0, "αCPU", .cyan))
+            out.append((rA * alphaB / 60.0, "αCPU", .cyan))
             if model.spectrumFullRange {
-                out.append((rA * 14.0 / 60.0, "α2×", .cyan.opacity(0.75)))
+                out.append((rA * (alphaB * 2.0) / 60.0, "α2×", .cyan.opacity(0.75)))
             }
         }
+        let betaB = Double(max(1, model.betaState.cpuBlades))
         if let rB = model.betaState.cpuRpm, rB > 500 {
-            out.append((rB * 7.0 / 60.0, "βCPU", .green))
+            out.append((rB * betaB / 60.0, "βCPU", .green))
             if model.spectrumFullRange {
-                out.append((rB * 14.0 / 60.0, "β2×", .green.opacity(0.75)))
+                out.append((rB * (betaB * 2.0) / 60.0, "β2×", .green.opacity(0.75)))
             }
         }
         if let f3 = model.deltaState.caseFanRpms["FAN3"], f3 > 400 {
@@ -3077,16 +3095,17 @@ struct ContentView: View {
                 out.append((bh * 22.0 / 60.0, "BH\(idx)2×", .purple.opacity(0.75)))
             }
         }
-        if model.spectrumFullRange {
-            for (idx, zr) in model.zetaState.gpuFanRpms.enumerated() where zr > 400 {
-                out.append((zr * 15.0 / 60.0, "ζG\(idx)", .pink.opacity(0.8)))
+        for (idx, zr) in model.zetaState.gpuFanRpms.enumerated() where zr > 400 {
+            out.append((zr * 35.0 / 60.0, "ζG\(idx)", .pink.opacity(0.85)))
+            if model.spectrumFullRange {
+                out.append((zr * 15.0 / 60.0, "ζG\(idx)15", .pink.opacity(0.55)))
             }
         }
         return out
     }
 
     private var rightControlColumn: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 6) {
             // Fleet live telemetry + Duo controls
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -3105,7 +3124,7 @@ struct ContentView: View {
                     zetaReadOnlyBadge(model.zetaState)
                 }
             }
-            .padding(10)
+            .padding(8)
             .background(Color(white: 0.12))
             .cornerRadius(10)
 
@@ -3218,6 +3237,11 @@ struct ContentView: View {
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                         .font(.caption2)
+                    Toggle("Major Harmony", isOn: $model.majorHarmonyMode)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .font(.caption2)
+                        .tint(.green)
                     if model.autoHuntWatch && !model.continuousExperiments {
                         Toggle("Nudge", isOn: $model.autoHuntAutoNudge)
                             .toggleStyle(.switch)
@@ -3493,7 +3517,8 @@ struct ContentView: View {
                     }
                 }
             }
-            .padding(10)
+            .frame(minHeight: 165)
+            .padding(8)
             .background(Color(white: 0.12))
             .cornerRadius(10)
 
@@ -3517,7 +3542,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .frame(height: 120)
+            .frame(height: 76)
             .padding(8)
             .background(Color(white: 0.09))
             .cornerRadius(8)

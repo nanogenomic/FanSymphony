@@ -20,6 +20,7 @@ public struct NodeLiveState: Codable {
     public var cpuDuty: Int = 0
     public var localCpuDuty: Int = 0
     public var cpuRpm: Double? = nil
+    public var cpuBlades: Int = 9
     public var cpuTargetRpm: Double? = nil
     public var cpuHarmonicMode: String = "-"
     public var cpuTrim: Int = 0
@@ -560,6 +561,7 @@ public final class FleetController {
         st.cpuDuty = (d["cpu_duty"] as? Int) ?? 0
         st.localCpuDuty = (d["local_cpu_duty"] as? Int) ?? 0
         st.cpuRpm = d["cpu_rpm"] as? Double
+        if let cb = d["cpu_blades"] as? Int, cb >= 4 && cb <= 20 { st.cpuBlades = cb }
         st.cpuTargetRpm = d["cpu_target_rpm"] as? Double
         st.cpuHarmonicMode = (d["cpu_harmonic_mode"] as? String) ?? "-"
         st.cpuTrim = (d["cpu_rpm_trim"] as? Int) ?? 0

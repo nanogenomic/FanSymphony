@@ -92,6 +92,12 @@ public struct RoomClashDiagnosis: Codable, Hashable {
     public let hfWhineScore: Double
 }
 
+public struct ChordHarmonySummary: Codable, Hashable {
+    public let score: Double
+    public let label: String
+    public let isMajorConsonant: Bool
+}
+
 public struct CalibrationStep: Codable, Hashable, Identifiable {
     public var id: String { "\(host)-\(pwm)" }
     public let host: String
@@ -1110,13 +1116,130 @@ public final class AcousticEngine {
         return (score, label)
     }
 
+    /// Just-Intonation Major Harmony evaluator: rewards Octave (2:1), Major 3rd (5:4), Perfect 4th (4:3),
+    /// Perfect 5th (3:2), Major 6th (5:3); penalizes Unison beats, Minor/Major 2nds, Tritones, Major 7ths.
+    public static func majorIntervalCost(f1: Double, f2: Double) -> (cost: Double, label: String) {
+        let fLo = min(f1, f2)
+        let fHi = max(f1, f2)
+        guard fLo > 20.0 else { return (0.0, "--") }
+        let df = fHi - fLo
+        if df < 35.0 {
+            return (36.0 * (1.0 - df / 35.0), "Unison Beat")
+        }
+        let rawRatio = fHi / fLo
+        if abs(rawRatio - 2.0) <= 0.035 || abs(rawRatio - 4.0) <= 0.06 {
+            return (-9.0, "Octave (2:1)")
+        }
+        var r = rawRatio
+        while r >= 2.0 { r /= 2.0 }
+        if abs(r - 1.0) <= 0.025 || abs(r - 2.0) <= 0.025 {
+            return (-8.0, "Octave (2:1)")
+        }
+        if abs(r - 1.25) <= 0.025 {
+            return (-10.0, "Major 3rd (5:4)")
+        }
+        if abs(r - (4.0 / 3.0)) <= 0.025 {
+            return (-8.0, "Perfect 4th (4:3)")
+        }
+        if abs(r - 1.50) <= 0.028 {
+            return (-12.0, "Perfect 5th (3:2)")
+        }
+        if abs(r - (5.0 / 3.0)) <= 0.030 {
+            return (-8.0, "Major 6th (5:3)")
+        }
+        if r < 1.095 {
+            return (28.0, "Minor 2nd (dissonant)")
+        }
+        if r < 1.165 {
+            return (16.0, "Major 2nd")
+        }
+        if r < 1.225 {
+            return (4.0, "Minor 3rd")
+        }
+        if r >= 1.385 && r <= 1.455 {
+            return (20.0, "Tritone (dissonant)")
+        }
+        if r >= 1.83 {
+            return (18.0, "Major 7th (dissonant)")
+        }
+        return (0.0, String(format: "%.2f×", r))
+    }
+
+    public static func evaluateRoomChordHarmony(peaks: [TonalPeak]) -> ChordHarmonySummary {
+        let nonMains = Array(peaks.filter { !isMainsHum($0.freqHz) }.prefix(6))
+        guard nonMains.count >= 2 else {
+            return ChordHarmonySummary(score: 82.0, label: "Single Tone", isMajorConsonant: true)
+        }
+        var weightedCost = 0.0
+        var weightSum = 0.0
+        var hasMinor2nd = false
+        var bestConsLbl = ""
+        var bestConsWeight = 0.0
+        let maxDba = nonMains[0].levelDba
+        for i in 0..<nonMains.count {
+            for j in (i + 1)..<nonMains.count {
+                let w1 = max(0.2, pow(10.0, (nonMains[i].levelDba - maxDba) / 20.0))
+                let w2 = max(0.2, pow(10.0, (nonMains[j].levelDba - maxDba) / 20.0))
+                let w = min(w1, w2)
+                let (c, lbl) = majorIntervalCost(f1: nonMains[i].freqHz, f2: nonMains[j].freqHz)
+                weightedCost += c * w
+                weightSum += w
+                let df = abs(nonMains[i].freqHz - nonMains[j].freqHz)
+                if lbl.contains("Minor 2nd") && df >= 12.0 {
+                    hasMinor2nd = true
+                }
+                if c < 0.0 && w > bestConsWeight {
+                    bestConsWeight = w
+                    bestConsLbl = lbl
+                }
+            }
+        }
+
+        // Check for octave-folded Major Triad (1 : 5/4 : 3/2) across top peaks
+        var hasMajorTriad = false
+        for i in 0..<nonMains.count {
+            let fRoot = nonMains[i].freqHz
+            var hasM3 = false
+            var hasP5 = false
+            for j in 0..<nonMains.count where j != i {
+                var r = nonMains[j].freqHz / max(fRoot, 1.0)
+                while r < 1.0 { r *= 2.0 }
+                while r >= 2.0 { r /= 2.0 }
+                if abs(r - 1.25) <= 0.03 { hasM3 = true }
+                if abs(r - 1.50) <= 0.035 { hasP5 = true }
+            }
+            if hasM3 && hasP5 {
+                hasMajorTriad = true
+                break
+            }
+        }
+        if hasMajorTriad {
+            weightedCost -= 10.0 * max(1.0, weightSum * 0.35)
+        }
+
+        let avgCost = weightedCost / max(weightSum, 1e-6)
+        let score = max(0.0, min(100.0, 68.0 - avgCost * 2.2))
+        let label: String
+        if hasMajorTriad && !hasMinor2nd {
+            label = "Major Triad (4:5:6)"
+        } else if hasMinor2nd {
+            label = "Chromatic Cluster (m2)"
+        } else if !bestConsLbl.isEmpty && score >= 62.0 {
+            label = bestConsLbl
+        } else {
+            label = score >= 65.0 ? "Major Consonant" : "Clashing Cluster"
+        }
+        return ChordHarmonySummary(score: score, label: label, isMajorConsonant: score >= 65.0)
+    }
+
     /// Isolates acoustic roughness, beating, HF harmonic clashes (1x..4x BPF), and band loudness
     /// attributable to controllable alpha + beta fans (and their cross-terms against static room tones).
     public static func computeControllableScore(
         snapshot: AcousticSnapshot,
         alphaBpfHz: Double,
         betaBpfHz: Double,
-        staticBgHz: [Double]
+        staticBgHz: [Double],
+        majorHarmony: Bool = false
     ) -> (cost: Double, diss: Double, bandDba: Double, nbSwingDb: Double) {
         let harmonics: [(Double, Double)] = [(1.0, 1.0), (2.0, 0.45), (3.0, 0.25), (4.0, 0.15)]
         var dissRaw = 0.0
@@ -1227,12 +1350,22 @@ public final class AcousticEngine {
         } ?? false
         let nbSwing = max(nearLoudest ? snapshot.narrowbandSwingDb : min(snapshot.narrowbandSwingDb, matchedMod * 0.45), hfWarbleSwing * 0.75)
 
+        var harmonyAdj = 0.0
+        if majorHarmony {
+            harmonyAdj += 0.45 * majorIntervalCost(f1: alphaBpfHz, f2: betaBpfHz).cost
+            for fBg in cleanBg {
+                harmonyAdj += 0.22 * (majorIntervalCost(f1: alphaBpfHz, f2: fBg).cost + majorIntervalCost(f1: betaBpfHz, f2: fBg).cost)
+            }
+            harmonyAdj = max(-18.0, min(32.0, harmonyAdj))
+        }
+
         let dissScore = min(100.0, max(0.0, dissRaw * 95.0 + beatPenalty + staticPenalty + matchedMod * 0.35))
         let cost = 0.40 * dissScore
                  + 0.30 * max(0.0, bandDba + 90.0)
                  + 0.16 * min(100.0, nbSwing * 3.5)
                  + 0.18 * snapshot.hfWhineScore
                  - 4.0 * snapshot.spectralFlatness
+                 + harmonyAdj
         return (cost, dissScore, bandDba, nbSwing)
     }
 
@@ -1263,7 +1396,8 @@ public final class AcousticEngine {
         z0: Int,
         z1: Int,
         snapshot: AcousticSnapshot? = nil,
-        roomObstacleHz: [Double] = []
+        roomObstacleHz: [Double] = [],
+        majorHarmony: Bool = false
     ) -> (cost: Double, ttDiss: Double, internalDiss: Double, bandDba: Double, matchedSwingDb: Double, intervalSummary: String) {
         let weights: [String: Double] = [
             "FAN2": 1.0, "FAN3": 1.0, "FAN5": 1.0,
@@ -1432,6 +1566,21 @@ public final class AcousticEngine {
             }
         }
 
+        var majorAdj = 0.0
+        if majorHarmony {
+            let f2 = (fans["FAN2"] ?? 0.0) * 7.0 / 60.0
+            let f5 = (fans["FAN5"] ?? 0.0) * 7.0 / 60.0
+            for fCase in [f2, f5] where fCase > 60.0 {
+                for rpmTT in ttRpms where rpmTT > 400.0 {
+                    majorAdj += 0.20 * majorIntervalCost(f1: fCase, f2: rpmTT * 11.0 / 60.0).cost
+                }
+                for fObs in roomObstacleHz where fObs > 100.0 && fObs <= 2200.0 {
+                    majorAdj += 0.15 * majorIntervalCost(f1: fCase, f2: fObs).cost
+                }
+            }
+            majorAdj = max(-12.0, min(20.0, majorAdj))
+        }
+
         let ttDiss = min(100.0, max(0.0, ttRaw))
         let internalDiss = min(100.0, max(0.0, intRaw + crossRoomPen))
         let dutyCost = 0.70 * Double(z0) + 0.16 * pow(max(0.0, Double(z0) - 12.0), 2.0)
@@ -1463,11 +1612,11 @@ public final class AcousticEngine {
             let baseSwing = maxMod > 0.0 ? min(snap.narrowbandSwingDb, max(3.0, maxMod * 0.55)) : snap.narrowbandSwingDb * 0.5
             matchedSwingDb = max(baseSwing, interSwing)
             let smoothAdj = (0.12 * snap.hfWhineScore) - (4.0 * snap.spectralFlatness)
-            totalCost = 0.38 * ttDiss + 0.20 * internalDiss + 0.24 * max(0.0, bandDba + 90.0) + 0.18 * min(100.0, matchedSwingDb * 3.5) + 0.5 * dutyCost + smoothAdj
+            totalCost = 0.38 * ttDiss + 0.20 * internalDiss + 0.24 * max(0.0, bandDba + 90.0) + 0.18 * min(100.0, matchedSwingDb * 3.5) + 0.5 * dutyCost + smoothAdj + majorAdj
         } else {
             bandDba = -55.0
             matchedSwingDb = 0.0
-            totalCost = 0.58 * ttDiss + 0.27 * internalDiss + dutyCost
+            totalCost = 0.58 * ttDiss + 0.27 * internalDiss + dutyCost + majorAdj
         }
 
         let summary: String
@@ -1812,7 +1961,8 @@ public enum AcousticOptimizer {
         alphaMaxPwm: Int = 86,
         betaMinPwm: Int = 52,
         betaMaxPwm: Int = 78,
-        maxCandidates: Int = 6
+        maxCandidates: Int = 6,
+        majorHarmony: Bool = false
     ) -> [ChordCandidate] {
         var all: [ChordCandidate] = []
         let bg = Array(Set((alpha.staticBackgroundPeaksHz + beta.staticBackgroundPeaksHz).map { round($0) }))
@@ -1872,11 +2022,11 @@ public enum AcousticOptimizer {
                 }
                 let predDissScore = min(100.0, diss * 105.0 + beatPenalty)
 
-                // Consonant bonus around pure 3:4, 4:5, 2:3, 5:6, 5:4
+                // Consonant bonus: pure Major intervals (1:2, 3:5, 2:3 P5, 3:4 P4, 4:5 M3)
                 let rLow = min(rpmA, rpmB) / max(rpmA, rpmB)
-                let knownConsonant: [(Double, String)] = [
-                    (0.5, "1:2"), (2.0 / 3.0, "2:3"), (0.75, "3:4"), (0.8, "4:5"), (5.0 / 6.0, "5:6")
-                ]
+                let knownConsonant: [(Double, String)] = majorHarmony
+                    ? [(0.5, "1:2 Oct"), (0.6, "3:5 M6"), (2.0 / 3.0, "2:3 P5"), (0.75, "3:4 P4"), (0.8, "4:5 M3")]
+                    : [(0.5, "1:2"), (2.0 / 3.0, "2:3"), (0.75, "3:4"), (0.8, "4:5"), (5.0 / 6.0, "5:6")]
                 var bestConsDist = 9.9
                 var rLabel = String(format: "%.2f", rLow)
                 for (tgt, lbl) in knownConsonant {
@@ -1886,7 +2036,8 @@ public enum AcousticOptimizer {
                         if dist < 0.025 { rLabel = lbl }
                     }
                 }
-                let consBonus = bestConsDist < 0.02 ? -6.0 * (1.0 - bestConsDist / 0.02) : 0.0
+                let consWeight = majorHarmony ? 10.0 : 6.0
+                let consBonus = bestConsDist < 0.022 ? -consWeight * (1.0 - bestConsDist / 0.022) : 0.0
                 let splCost = 0.30 * max(0.0, 0.5 * (dbaA + dbaB) + 85.0)
                 let dutyBias = 0.08 * Double(pa + pb)
                 let totalCost = predDissScore + resPenA + resPenB + splCost + dutyBias + consBonus
@@ -1928,14 +2079,15 @@ public enum AcousticOptimizer {
         staticBgHz: [Double],
         liveWinner: ChordCandidate? = nil,
         currentAlphaTctl: Double? = nil,
-        currentBetaTctl: Double? = nil
+        currentBetaTctl: Double? = nil,
+        majorHarmony: Bool = false
     ) -> SynthesizedCurves {
         let cleanBg = Array(Set((staticBgHz + alpha.staticBackgroundPeaksHz + beta.staticBackgroundPeaksHz)
             .filter { $0 > 100.0 }
             .map { round($0) })).sorted()
-        let knownConsonant: [(Double, String)] = [
-            (0.5, "1:2"), (2.0 / 3.0, "2:3"), (0.75, "3:4"), (0.8, "4:5"), (5.0 / 6.0, "5:6")
-        ]
+        let knownConsonant: [(Double, String)] = majorHarmony
+            ? [(0.5, "1:2"), (0.6, "3:5"), (2.0 / 3.0, "2:3"), (0.75, "3:4"), (0.8, "4:5")]
+            : [(0.5, "1:2"), (2.0 / 3.0, "2:3"), (0.75, "3:4"), (0.8, "4:5"), (5.0 / 6.0, "5:6")]
 
         // 7-rung thermal operating envelope: cooler Alpha (<85C target, emergency 90C) paired with Beta (55..94C)
         let rungSpecs: [(tempC: Int, alphaTempC: Int, loA: Int, hiA: Int, loB: Int, hiB: Int)] = [
@@ -2054,7 +2206,7 @@ public enum AcousticOptimizer {
                             if dist < 0.025 { rLabel = lbl }
                         }
                     }
-                    let consBonus = bestConsDist < 0.02 ? -7.0 * (1.0 - bestConsDist / 0.02) : 0.0
+                    let consBonus = bestConsDist < 0.022 ? -(majorHarmony ? 10.0 : 7.0) * (1.0 - bestConsDist / 0.022) : 0.0
                     let splCost = 0.25 * max(0.0, 0.5 * (dbaA + dbaB) + 85.0)
                     let dutyBias = 0.05 * Double(pa + pb)
 
@@ -2106,11 +2258,13 @@ public enum AcousticOptimizer {
 
         let alphaCurve = rungs.map { "\($0.alphaTempC):\($0.alphaPwm)" }.joined(separator: ",")
         let betaCurve = rungs.map { "\($0.tempC):\($0.betaPwm)" }.joined(separator: ",")
-        // Strict non-unison ratios: NEVER include 1.0; include 5:6 (0.8333) to bridge 4:5..1:1
+        // Strict non-unison ratios: NEVER include 1.0; in Major Harmony omit 5:6 Minor 3rd and emphasize 3:5, 2:3, 3:4, 4:5
         let ratioMap: [String: String] = [
-            "1:2": "0.5", "2:3": "0.6667", "3:4": "0.75", "4:5": "0.8", "5:6": "0.8333"
+            "1:2": "0.5", "3:5": "0.6", "2:3": "0.6667", "3:4": "0.75", "4:5": "0.8", "5:6": "0.8333"
         ]
-        var ratios = ["0.5", "0.6667", "0.75", "0.8", "0.8333", "1.25"]
+        var ratios = majorHarmony
+            ? ["0.5", "0.6", "0.6667", "0.75", "0.8", "1.25"]
+            : ["0.5", "0.6667", "0.75", "0.8", "0.8333", "1.25"]
         if let topSym = winnerRatioCounts.max(by: { $0.value < $1.value })?.key,
            let topVal = ratioMap[topSym] {
             ratios = [topVal] + ratios.filter { $0 != topVal }
@@ -2167,13 +2321,14 @@ public enum AcousticOptimizer {
         liveFanaRpm: Double? = nil,
         fixedZ1: Int = 70,
         maxCandidates: Int = 8,
-        roomObstacleHz: [Double] = []
+        roomObstacleHz: [Double] = [],
+        majorHarmony: Bool = false
     ) -> [DeltaTTCandidate] {
         let z0Grid = [8, 10, 12, 14, 16, 18, 20, 22, 24]
         var all: [DeltaTTCandidate] = []
         for z0 in z0Grid {
             let fans = AcousticEngine.estimateDeltaFans(z0: z0, z1: fixedZ1, liveFanaRpm: liveFanaRpm)
-            let sc = AcousticEngine.computeDeltaTTScore(fans: fans, ttRpms: ttRpms, z0: z0, z1: fixedZ1, snapshot: nil, roomObstacleHz: roomObstacleHz)
+            let sc = AcousticEngine.computeDeltaTTScore(fans: fans, ttRpms: ttRpms, z0: z0, z1: fixedZ1, snapshot: nil, roomObstacleHz: roomObstacleHz, majorHarmony: majorHarmony)
             let note = sc.ttDiss < 12.0 ? "Harmonic off BH0/1" : sc.intervalSummary
             all.append(DeltaTTCandidate(
                 z0: z0,

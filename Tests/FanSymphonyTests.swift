@@ -592,6 +592,86 @@ struct DSPTestRunner {
               "Expected ok/none diagnosis for smooth broadband noise, got \(dOk)")
         print("Test22 diagnoseRoomClashes PASSED (\(dHf.headline) | \(dDelta.headline) | \(dOk.headline))")
 
+        // 23. 35-blade Zeta RTX PRO 6000 blower + 9-blade Alpha CPU attribution (1271 / 1437 / 1455 / 1570 Hz)
+        let z23Hints: [FanRpmHint] = [
+            FanRpmHint(label: "Zeta GPU0", rpm: 2691.0, blades: [35, 36, 15, 1], toleranceHz: 14.0, toleranceRatio: 0.012, priority: 0),
+            FanRpmHint(label: "Zeta GPU1", rpm: 2470.0, blades: [35, 36, 15, 1], toleranceHz: 14.0, toleranceRatio: 0.012, priority: 0),
+            FanRpmHint(label: "Zeta GPU2", rpm: 2179.0, blades: [35, 36, 15, 1], toleranceHz: 14.0, toleranceRatio: 0.012, priority: 0),
+            FanRpmHint(label: "Alpha CPU", rpm: 9700.0, blades: [9, 7], toleranceHz: 20.0, toleranceRatio: 0.015, priority: 0),
+        ]
+        var s23Sig = [Float](repeating: 0, count: n19)
+        for i in 0..<n19 {
+            let t = Double(i) / sr
+            s23Sig[i] = Float(
+                0.22 * sin(2.0 * .pi * 1271.0 * t)
+                + 0.24 * sin(2.0 * .pi * 1437.0 * t)
+                + 0.25 * sin(2.0 * .pi * 1455.0 * t)
+                + 0.28 * sin(2.0 * .pi * 1570.0 * t)
+            )
+        }
+        let s23 = engine.analyze(
+            samples: s23Sig,
+            sampleRate: sr,
+            alphaRpmHint: 9700.0,
+            betaRpmHint: nil,
+            extraFanHints: z23Hints
+        )
+        let peakAt: (Double) -> TonalPeak? = { target in
+            s23.topPeaks.min(by: { abs($0.freqHz - target) < abs($1.freqHz - target) })
+        }
+        let p1271 = peakAt(1271.0)
+        let p1437 = peakAt(1437.0)
+        let p1455 = peakAt(1455.0)
+        let p1570 = peakAt(1570.0)
+        check((p1271?.sourceHint.contains("Zeta GPU2") ?? false) && (p1271?.sourceHint.contains("35b") ?? false),
+              "1271 Hz must attribute to Zeta GPU2 (35b), got \(p1271?.sourceHint ?? "nil")")
+        check((p1437?.sourceHint.contains("Zeta GPU1") ?? false) && (p1437?.sourceHint.contains("35b") ?? false),
+              "1437 Hz must attribute to Zeta GPU1 (35b), got \(p1437?.sourceHint ?? "nil")")
+        check(p1455?.sourceHint.contains("Alpha CPU") ?? false,
+              "1455 Hz must attribute to Alpha CPU (9b), got \(p1455?.sourceHint ?? "nil")")
+        check((p1570?.sourceHint.contains("Zeta GPU0") ?? false) && (p1570?.sourceHint.contains("35b") ?? false),
+              "1570 Hz must attribute to Zeta GPU0 (35b), got \(p1570?.sourceHint ?? "nil")")
+        print("Test23 Zeta 35b & Alpha 9b attribution PASSED (\(p1271?.sourceHint ?? ""), \(p1437?.sourceHint ?? ""), \(p1455?.sourceHint ?? ""), \(p1570?.sourceHint ?? ""))")
+
+        // 24. Major-Harmony interval scoring, ChordHarmonySummary, and optimizer bias
+        let m3 = AcousticEngine.majorIntervalCost(f1: 1000.0, f2: 1250.0)
+        let p5 = AcousticEngine.majorIntervalCost(f1: 1000.0, f2: 1500.0)
+        let m2 = AcousticEngine.majorIntervalCost(f1: 1271.0, f2: 1312.0)
+        let tritone = AcousticEngine.majorIntervalCost(f1: 1000.0, f2: 1414.0)
+        check(m3.cost < 0.0 && m3.label.contains("Major 3rd"), "1000:1250 must score as Major 3rd, got \(m3)")
+        check(p5.cost < m3.cost && p5.label.contains("Perfect 5th"), "1000:1500 must score strongest as Perfect 5th, got \(p5)")
+        check(m2.cost > 20.0 && m2.label.contains("Minor 2nd"), "1271:1312 must be penalized as Minor 2nd, got \(m2)")
+        check(tritone.cost > 15.0 && tritone.label.contains("Tritone"), "1000:1414 must be penalized as Tritone, got \(tritone)")
+
+        let majorPeaks = [
+            TonalPeak(freqHz: 1046.5, levelDb: -50.0, levelDba: -48.0, snrDb: 20.0, inferredBladeCount: 35, inferredRpm: nil, sourceHint: "C6"),
+            TonalPeak(freqHz: 1318.5, levelDb: -50.0, levelDba: -48.0, snrDb: 20.0, inferredBladeCount: 35, inferredRpm: nil, sourceHint: "E6"),
+            TonalPeak(freqHz: 1568.0, levelDb: -50.0, levelDba: -48.0, snrDb: 20.0, inferredBladeCount: 35, inferredRpm: nil, sourceHint: "G6"),
+        ]
+        let chromaticPeaks = [
+            TonalPeak(freqHz: 1271.0, levelDb: -50.0, levelDba: -48.0, snrDb: 20.0, inferredBladeCount: 35, inferredRpm: nil, sourceHint: "D#6"),
+            TonalPeak(freqHz: 1312.0, levelDb: -50.0, levelDba: -48.0, snrDb: 20.0, inferredBladeCount: 35, inferredRpm: nil, sourceHint: "E6"),
+            TonalPeak(freqHz: 1437.0, levelDb: -50.0, levelDba: -48.0, snrDb: 20.0, inferredBladeCount: 35, inferredRpm: nil, sourceHint: "F6"),
+            TonalPeak(freqHz: 1570.0, levelDb: -50.0, levelDba: -48.0, snrDb: 20.0, inferredBladeCount: 35, inferredRpm: nil, sourceHint: "G6"),
+        ]
+        let hMajor = AcousticEngine.evaluateRoomChordHarmony(peaks: majorPeaks)
+        let hChrom = AcousticEngine.evaluateRoomChordHarmony(peaks: chromaticPeaks)
+        check(hMajor.isMajorConsonant && hMajor.score > hChrom.score + 25.0 && hMajor.label.contains("Major Triad"),
+              "C6-E6-G6 must score Major Triad consonant (\(hMajor)) well above chromatic cluster (\(hChrom))")
+        check(!hChrom.isMajorConsonant && hChrom.label.contains("Chromatic"),
+              "1271-1312-1437-1570 chromatic cluster must fail consonant gate, got \(hChrom)")
+
+        let scP5 = AcousticEngine.computeControllableScore(snapshot: s1, alphaBpfHz: 1500.0, betaBpfHz: 1000.0, staticBgHz: [], majorHarmony: true)
+        let scTritone = AcousticEngine.computeControllableScore(snapshot: s1, alphaBpfHz: 1414.0, betaBpfHz: 1000.0, staticBgHz: [], majorHarmony: true)
+        check(scP5.cost < scTritone.cost,
+              "Major harmony mode must prefer Perfect 5th (cost=\(scP5.cost)) over Tritone (cost=\(scTritone.cost))")
+
+        let dFansMajor = AcousticEngine.estimateDeltaFans(z0: 10, z1: 90, liveFanaRpm: 1400.0)
+        let scMajorDelta = AcousticEngine.computeDeltaTTScore(fans: dFansMajor, ttRpms: liveTT, z0: 10, z1: 90, snapshot: nil, roomObstacleHz: [], majorHarmony: true)
+        check(scMajorDelta.cost.isFinite, "computeDeltaTTScore with majorHarmony must be finite")
+        print(String(format: "Test24 Major Harmony PASSED (triad=%.1f [%@] vs chrom=%.1f [%@], p5=%.1f < tritone=%.1f)",
+                     hMajor.score, hMajor.label, hChrom.score, hChrom.label, scP5.cost, scTritone.cost))
+
         print("ALL FANSYMPHONY TESTS PASSED")
     }
 }
